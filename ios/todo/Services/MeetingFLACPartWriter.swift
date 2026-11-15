@@ -27,7 +27,7 @@ nonisolated final class MeetingFLACPartWriter {
     private var terminalError: (any Error)?
 
     init(directory: URL) throws {
-        self.directory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        self.directory = directory.canonicalFileURL
         guard Self.reserveDirectory(self.directory) else { throw MeetingFLACPartWriterError.writerUnavailable }
         ownsDirectory = true
         do {
@@ -49,7 +49,7 @@ nonisolated final class MeetingFLACPartWriter {
     /// An active native FLAC is not a recovery candidate, even if its current
     /// header happens to open. Its sample count and final frame are still mutable.
     static func withRecoveryAccess<Result>(to directory: URL, _ recover: () throws -> Result) rethrows -> Result? {
-        let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let directory = directory.canonicalFileURL
         guard reserveDirectory(directory) else { return nil }
         defer { directoryLock.withLock { _ = reservedDirectories.remove(directory.path) } }
         return try recover()

@@ -203,12 +203,21 @@ final class FullCloudSyncEngine {
     // Acknowledged tombstones also permit the next pass's read-only inventory;
     // unsettledMeetingKeys always overrides them before file mutations.
     private(set) var settledMeetingTombstones = Set<String>()
+    /// Set by review detection, consumed by the next reconcile. When a review ran,
+    /// any mergeable-entity key that is competing or concurrent at reconcile time
+    /// but cannot be merged appeared after review: it is held for the next review,
+    /// never published over the remote. Engine-only callers keep the old fallback.
+    private var reviewedBeforeReconcile = false
     private var journalDirty = false
 
     private enum Operation {
         case apply(CloudDataRevision)
         case publish(CloudSyncCheckpoint)
         case converge(CloudDataRevision?, CloudSyncCheckpoint, Data)
+        /// Field-merged bytes equal to no existing version. No publication intent
+        /// is journaled before apply: a crash replays the same merge, and a merge
+        /// that is no longer possible holds the key for explicit review.
+        case merge(CloudSyncCheckpoint, Data)
         case inspect(CloudDataRevision, adopt: Bool)
     }
 
@@ -223,11 +232,38 @@ final class FullCloudSyncEngine {
         } else { journal = CloudSyncJournal() }
     }
 
+    /// Single decision shared by review detection and reconciliation, so a key is
+    /// never merged by one and held or overwritten by the other. Revisions carry
+    /// no ancestry, so no version can be proven a common ancestor: the merge is
+    /// base-free and succeeds only when every user field already agrees.
+    private func automaticMerge(key: String, local: Data?, baseline: CloudSyncCheckpoint?,
+                                peers: [(revision: CloudDataRevision, payload: Data?)]) -> Data? {
+        guard journal.pendingPublications[key] == nil, CloudModelCodec.supportsFieldMerge(key: key),
+              let local, !peers.isEmpty else { return nil }
+        let ordered = peers.sorted { newer($1.revision, than: checkpoint($0.revision)) }
+        var peerDigests = Set<String>()
+        var candidates = [Data]()
+        for peer in ordered {
+            guard let payload = peer.payload else { return nil } // Deletion vs edit stays a review.
+            if peerDigests.insert(CloudFileStore.digest(payload)).inserted { candidates.append(payload) }
+        }
+        // Only a real unpublished edit (or an independent creation) competes. An
+        // unedited device's copy is the stale baseline and must not re-enter as
+        // the newest candidate, reverting the peers' derived values.
+        let localDigest = CloudFileStore.digest(local)
+        if !peerDigests.contains(localDigest), baseline == nil || localDigest != baseline?.digest {
+            candidates.append(local)
+        }
+        guard candidates.count > 1 else { return nil }
+        return CloudModelCodec.mergedPayload(key: key, candidates: candidates)
+    }
+
     /// Review only actual competing model edits. Ordinary incoming updates and
     /// an initial cloud restore are not conflicts merely because bytes differ.
     func modelConflicts(local: CloudModelCodec.Snapshot,
                         isTemporarilyUnavailable: (String) -> Bool = { _ in false }) async throws -> [CloudSyncConflict] {
         unavailableConflictKeys = []
+        reviewedBeforeReconcile = true
         var descriptor = FetchDescriptor<CloudDataRevision>()
         descriptor.propertiesToFetch = [\.revisionID, \.itemKey, \.logicalClock, \.installationID, \.isTombstone, \.contentDigest]
         let rows = try cloud.fetch(descriptor).filter { CloudModelCodec.isModelKey($0.itemKey) }
@@ -265,10 +301,14 @@ final class FullCloudSyncEngine {
             // not only the currently winning logical clock.
             var unavailable = false
             var relevant = concurrent ? versions.map(\.payload) : []
+            var peerPayloads = [(revision: CloudDataRevision, payload: Data?)]()
             for revision in revisions {
                 do {
                     let payload = try await materialize(revision)
-                    if revision.logicalClock == latest?.logicalClock { relevant.append(payload) }
+                    if revision.logicalClock == latest?.logicalClock {
+                        relevant.append(payload)
+                        peerPayloads.append((revision, payload))
+                    }
                     versions.append(try CloudModelCodec.reviewVersion(key: key, payload: payload, origin: .cloud,
                         source: revision.installationID,
                         revision: revision.revisionID.uuidString + ":" + String(revision.logicalClock)))
@@ -297,6 +337,10 @@ final class FullCloudSyncEngine {
                 } catch is DecodingError {
                     DiagnosticRecorder.shared.record(error: FullCloudSyncError.invalidRevision,
                         component: "sync.fullData", operation: "reviewSchema")
+                }
+                // Non-overlapping field edits are combined by reconcile, not reviewed.
+                if automaticMerge(key: key, local: local.records[key], baseline: baseline, peers: peerPayloads) != nil {
+                    continue
                 }
             }
             result.append(CloudSyncConflict(key: key, versions: versions))
@@ -404,6 +448,8 @@ final class FullCloudSyncEngine {
             }
             return deferred || temporarilyUnavailable.contains(key) || isTemporarilyUnavailable(key)
         }
+        let reviewed = reviewedBeforeReconcile
+        reviewedBeforeReconcile = false
         didEnqueueChanges = false
         deferredKeys = []
         didCompleteInventory = false
@@ -517,6 +563,7 @@ final class FullCloudSyncEngine {
             var baseline = journal.items[key]
             let local = digests[key]
             let remote = latest[key]
+            let hadPendingPublication = journal.pendingPublications[key] != nil
             if let pending = journal.pendingPublications[key] {
                 if local == pending.digest {
                     if let remote, newer(remote, than: pending) {
@@ -596,6 +643,77 @@ final class FullCloudSyncEngine {
                     } catch FullCloudSyncError.revisionValidation(.missingPayload) {
                         missingPayloadKeys.insert(key)
                         continue
+                    } catch CloudFileError.changingFile {
+                        deferredKeys.insert(key)
+                        continue
+                    } catch {
+                        if error is CancellationError {
+                            guard !Task.isCancelled, isValid(), isUnavailable(key) else { throw error }
+                        } else {
+                            guard isValid(), !Task.isCancelled else { throw error }
+                            firstItemError = firstItemError ?? error
+                        }
+                        deferredKeys.insert(key)
+                        continue
+                    }
+                }
+            }
+            if !hadPendingPublication, CloudModelCodec.supportsFieldMerge(key: key),
+               let remote, !remote.isTombstone, let local {
+                let remoteDigest = checkpoint(remote).digest
+                let peers = revisionsByKey[key, default: []].filter { $0.logicalClock == remote.logicalClock }
+                let competing = Set(peers.map { checkpoint($0).digest ?? "deleted" }).count > 1
+                let concurrent = baseline.map {
+                    local != $0.digest && local != remoteDigest && newer(remote, than: $0)
+                } ?? false
+                // Two installations creating one stable identity (for example a
+                // deterministic mail-action task) before either saw the other.
+                let duplicateCreation = baseline == nil && local != remoteDigest
+                if competing || concurrent || duplicateCreation {
+                    do {
+                        var materialized = [(revision: CloudDataRevision, payload: Data?)]()
+                        for peer in peers {
+                            materialized.append((peer, try await materialize(peer)))
+                            try checkCurrent(isValid)
+                            if isUnavailable(key) { break }
+                        }
+                        if isUnavailable(key) { continue }
+                        guard let localData = try await load(key) else { throw CloudFileError.changingFile }
+                        try checkCurrent(isValid)
+                        if isUnavailable(key) { continue }
+                        guard try CloudRevisionPayloadReader.digest(localData) == local else {
+                            throw CloudFileError.changingFile
+                        }
+                        if let merged = automaticMerge(key: key, local: localData, baseline: baseline, peers: materialized) {
+                            let mergedDigest = CloudFileStore.digest(merged)
+                            if mergedDigest == remoteDigest {
+                                planApply(key, remote: remote, source: local, operations: &operations)
+                            } else {
+                                let intended = CloudSyncCheckpoint(digest: mergedDigest, revisionID: UUID(),
+                                    logicalClock: nextClock, installationID: installationID)
+                                if mergedDigest == local {
+                                    journal.pendingPublications[key] = intended
+                                    journalDirty = true
+                                    operations[key] = .publish(intended)
+                                } else {
+                                    operations[key] = .merge(intended, merged)
+                                }
+                            }
+                            continue
+                        }
+                        // Revisions can change between review detection and this
+                        // pass; a branch that is not mergeable now is held.
+                        if reviewed && (competing || concurrent) {
+                            deferredKeys.insert(key)
+                            continue
+                        }
+                    } catch FullCloudSyncError.revisionValidation(.missingPayload) {
+                        if reviewed && (competing || concurrent) {
+                            missingPayloadKeys.insert(key)
+                            continue
+                        }
+                        // A duplicate creation keeps the ordinary held-apply intent
+                        // below, which retries this same revision after delivery.
                     } catch CloudFileError.changingFile {
                         deferredKeys.insert(key)
                         continue
@@ -767,6 +885,30 @@ final class FullCloudSyncEngine {
                         if publications.count >= publicationLimit || payloadBytes >= payloadLimit {
                             try commitPublications()
                         }
+                    case .merge(let intended, let payload):
+                        try commitPublications()
+                        try await apply(key, payload)
+                        restored += 1
+                        try checkCurrent(isValid)
+                        if isUnavailable(key) { continue }
+                        let size = payload.count
+                        if !publications.isEmpty, size > payloadLimit - payloadBytes {
+                            try commitPublications()
+                        }
+                        let revision = CloudDataRevision(itemKey: key, clock: intended.logicalClock,
+                            installationID: intended.installationID, payload: payload, digest: intended.digest ?? "")
+                        revision.revisionID = intended.revisionID
+                        try checkCurrent(isValid)
+                        cloud.insert(revision)
+                        for old in revisionsByKey[key, default: []] {
+                            try checkCurrent(isValid)
+                            cloud.delete(old)
+                        }
+                        publications.append((key, intended, revision))
+                        payloadBytes += size
+                        if publications.count >= publicationLimit || payloadBytes >= payloadLimit {
+                            try commitPublications()
+                        }
                     case .inspect(let remote, let adopt):
                         _ = try await materialize(remote, needsPayload: false)
                         try checkCurrent(isValid)
@@ -806,6 +948,7 @@ final class FullCloudSyncEngine {
                     && !deferredKeys.contains(key) {
                 if case .publish? = operations[key] { continue }
                 if case .converge? = operations[key] { continue }
+                if case .merge? = operations[key] { continue }
                 guard let remote = latest[key] else { continue }
                 for old in revisionsByKey[key, default: []] where old !== remote {
                     try checkCurrent(isValid)

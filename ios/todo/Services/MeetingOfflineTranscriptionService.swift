@@ -361,8 +361,8 @@ nonisolated struct MeetingOfflineTranscriptionService: Sendable {
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
             throw Failure.invalidManifest
         }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
-        let directory = root.appendingPathComponent(manifest.relativeDirectory).standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
+        let directory = root.appendingPathComponent(manifest.relativeDirectory).canonicalFileURL
         guard directory.path.hasPrefix(root.path + "/") else { throw Failure.invalidManifest }
         var next: Int64 = 0
         for (index, part) in manifest.parts.sorted(by: { $0.partIndex < $1.partIndex }).enumerated() {

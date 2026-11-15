@@ -45,7 +45,7 @@ nonisolated enum MeetingAudioExporter {
         do {
             try MeetingCanonicalID.validateMeetingID(meetingID)
             guard !tracks.isEmpty else { throw ExportError.format }
-            let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+            let root = rootURL.canonicalFileURL
             let exports = try makeExportDirectory()
             let staging = exports.appendingPathComponent("meeting-\(meetingID)-tracks", isDirectory: true)
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true,
@@ -71,7 +71,7 @@ nonisolated enum MeetingAudioExporter {
                     throw ExportError.format
                 }
                 let source = root.appendingPathComponent(track.manifest.relativeDirectory, isDirectory: true)
-                    .standardizedFileURL.resolvingSymlinksInPath()
+                    .canonicalFileURL
                 guard source.path.hasPrefix(root.appendingPathComponent(track.meetingID).path + "/") else {
                     throw ExportError.format
                 }

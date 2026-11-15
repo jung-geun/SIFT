@@ -271,7 +271,7 @@ enum CloudModelCodec {
         }
 
         func erased() -> AnyEntity {
-            AnyEntity(name: name, validIdentity: validIdentity, validateSchema: validateSchema,
+            AnyEntity(name: name, fieldNames: fieldNames, validIdentity: validIdentity, validateSchema: validateSchema,
                 capture: { context, excludedTodoIDs, encoder, cache in
                     var result = Snapshot()
                     var inventory = [PersistentIdentifier: CaptureCache.Item]()
@@ -382,6 +382,7 @@ enum CloudModelCodec {
 
     private struct AnyEntity {
         let name: String
+        let fieldNames: Set<String>
         let validIdentity: (String) -> Bool
         let validateSchema: () throws -> Void
         let capture: (ModelContext, Set<UUID>, JSONEncoder, CaptureCache?) throws -> Snapshot
@@ -703,6 +704,88 @@ enum CloudModelCodec {
                 return lhs.canonicalBytes.lexicographicallyPrecedes(rhs.canonicalBytes)
             }
             return winner?.raw
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: Field-level automatic merge
+
+    private enum MergeRule {
+        /// Device-derived values: the newest candidate by logical revision order wins.
+        case newest
+        /// Timestamps never decide which edit wins; they only combine symmetrically.
+        case earliestDate, latestDate
+    }
+
+    /// The boundary between automatic merge and explicit review. Revisions carry
+    /// no ancestry, so a differing user field cannot be attributed to one side:
+    /// every field absent from this table must already be equal in all versions,
+    /// otherwise the identity stays an explicit review. Only these device-derived
+    /// values and timestamps may differ. Entities without a policy (meeting and
+    /// email records with file or analysis dependencies) are never merged here.
+    private static let mergePolicies: [String: [String: MergeRule]] = [
+        "Todo": [
+            "computedPriorityScore": .newest, "priorityReason": .newest, "aiRecommendedTime": .newest,
+            "aiNeedsNotification": .newest, "aiPersonaFit": .newest, "aiDetail": .newest, "aiEngine": .newest,
+            "aiRequestedProvider": .newest, "aiFallbackReason": .newest,
+            // Both versions completed the item: keep the first completion. A nil
+            // date on either side (not completed) is compared as a user value.
+            "completedAt": .earliestDate,
+            "createdAt": .earliestDate, "updatedAt": .latestDate
+        ],
+        "Persona": ["updatedAt": .latestDate],
+        "Memo": ["createdAt": .earliestDate, "updatedAt": .latestDate]
+    ]
+
+    static func supportsFieldMerge(key: String) -> Bool {
+        entityName(for: key).map { mergePolicies[$0] != nil } ?? false
+    }
+
+    /// Combines live versions of one identity whose user fields all agree.
+    /// `candidates` must be ordered oldest to newest by a device-independent
+    /// revision order so every installation merging the same set produces
+    /// identical canonical bytes. Returns nil when any user field differs, a
+    /// policy names an unknown property, or a payload cannot be read.
+    static func mergedPayload(key: String, candidates: [Data]) -> Data? {
+        guard let name = entityName(for: key), let policy = mergePolicies[name], !candidates.isEmpty,
+              let entity = mainEntities.first(where: { $0.name == name }) else { return nil }
+        do {
+            try entity.validateSchema()
+            guard Set(policy.keys).isSubset(of: entity.fieldNames) else { return nil }
+            let decoder = decoder()
+            let encoder = encoder()
+            let versions = try candidates.map { payload -> [String: Data] in
+                let envelope = try decoder.decode(Envelope.self, from: payload)
+                guard key == envelope.entity + "/" + envelope.identity, entity.validIdentity(envelope.identity) else {
+                    throw CodecError.identityMismatch(key)
+                }
+                return try decoder.decode(Envelope.self, from: entity.canonicalize(envelope, encoder, decoder)).fields
+            }
+            var merged = [String: Data]()
+            for field in entity.fieldNames.sorted() {
+                let values = versions.map { $0[field] }
+                if values.allSatisfy({ $0 == values[0] }) {
+                    merged[field] = values[0]
+                    continue
+                }
+                switch policy[field] {
+                case .newest?:
+                    merged[field] = values[values.count - 1]
+                case let rule? where rule == .earliestDate || rule == .latestDate:
+                    let dates = values.compactMap { $0.flatMap { try? decoder.decode(Date.self, from: $0) } }
+                    guard dates.count == values.count else { return nil }
+                    let index = rule == .earliestDate
+                        ? dates.indices.min { dates[$0] < dates[$1] }!
+                        : dates.indices.max { dates[$0] < dates[$1] }!
+                    merged[field] = values[index]
+                default:
+                    return nil // A user field differs: explicit review.
+                }
+            }
+            let envelope = Envelope(version: 1, entity: name, identity: String(key.dropFirst(name.count + 1)),
+                fields: merged)
+            return try entity.canonicalize(envelope, encoder, decoder)
         } catch {
             return nil
         }
