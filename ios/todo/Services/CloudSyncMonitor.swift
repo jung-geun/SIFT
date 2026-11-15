@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 
 enum CloudSyncPhase: Equatable {
     case idle
@@ -92,14 +93,14 @@ final class CloudSyncMonitor: ObservableObject {
         guard !hasCompletedInitialBanner, phase == .importing else { return }
         hasCompletedInitialBanner = true
         completionTask?.cancel()
-        withAnimation { phase = .completed }
+        withAnimation(AppTheme.motion(reduceMotion: UIAccessibility.isReduceMotionEnabled)) { phase = .completed }
         let duration = completionDuration
         completionTask = Task {
             do { try await Task.sleep(for: duration) }
             catch { return }
             guard !Task.isCancelled else { return }
             if phase != .idle {
-                withAnimation { phase = .idle }
+                withAnimation(AppTheme.motion(reduceMotion: UIAccessibility.isReduceMotionEnabled)) { phase = .idle }
             }
         }
     }

@@ -37,8 +37,6 @@ final class AppTutorialUITests: SIFTUITestCase {
         notes.typeText(notesText)
         XCTAssertEqual(notes.value as? String, notesText, "단계 전환이 입력 중인 메모를 끊었습니다.")
 
-        let dismissKeyboard = app.buttons["todo.add.dismissKeyboard"]
-        if dismissKeyboard.exists { tap(dismissKeyboard, message: "키보드를 닫을 수 없습니다.") }
         let due = app.switches["todo.add.dueDateToggle"]
         requireHittable(due, message: "마감 안내의 실제 스위치에 접근할 수 없습니다.")
         due.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()

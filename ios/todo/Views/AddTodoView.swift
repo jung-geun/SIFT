@@ -34,13 +34,11 @@ struct AddTodoView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTutorialState) private var tutorial
     @Environment(\.userVocabulary) private var userVocabulary
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ObservedObject var draft: AddTodoDraft
     @State private var calendarSources: [CalendarService.CalendarSourceGroup] = []
-    @State private var editorHeight: CGFloat = 0
     @FocusState private var focusedField: AddTodoDraft.Field?
 
     // MARK: - Body
@@ -55,6 +53,9 @@ struct AddTodoView: View {
                     TextField("제목 (필수)", text: $draft.title)
                         .accessibilityIdentifier("todo.add.titleField")
                         .focused($focusedField, equals: .title)
+                        // Return finishes typing; dragging the form also dismisses the keyboard.
+                        .submitLabel(.done)
+                        .onSubmit(dismissKeyboard)
                         .font(.headline)
                         .appTutorialGlow(tutorial?.currentStep == .addTodoTitle)
                         .appTutorialAnchor(screen: .addTodo, steps: [.addTodoTitle], above: true)
@@ -192,6 +193,8 @@ struct AddTodoView: View {
                             TextField("예: 업무, 마감, 학습", text: $draft.tagsText)
                                 .accessibilityIdentifier("todo.add.tagsField")
                                 .focused($focusedField, equals: .tags)
+                                .submitLabel(.done)
+                                .onSubmit(dismissKeyboard)
                                 .font(.body)
                                 .autocorrectionDisabled()
                         }
@@ -219,32 +222,6 @@ struct AddTodoView: View {
                     AppTutorialTipHost(tutorial: tutorial, screen: .addTodo)
                 }
             }
-            // The Form must own this inset so its scrollable viewport excludes Save,
-            // including when the keyboard reduces the navigation content's safe area.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 8) {
-                    if !usesToolbarSave {
-                        Button {
-                            Task { await addTodo() }
-                        } label: {
-                            Text(AppLanguage.localized("todo.add.saveAction", defaultValue: "할 일 저장", language: .current, comment: "Primary action to save a manually entered to-do."))
-                                .font(.headline)
-                                .frame(minHeight: 44)
-                                .frame(maxWidth: .infinity)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .buttonBorderShape(.roundedRectangle(radius: AppTheme.controlRadius))
-                        .disabled(!canSave)
-                        .accessibilityIdentifier("todo.add.saveButton")
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity)
-                        .background(.bar)
-                    }
-                }
-            }
             .navigationTitle("새 할 일")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -256,24 +233,12 @@ struct AddTodoView: View {
                         .keyboardShortcut(.defaultAction)
                 }
                 #else
+                // Same layout as the to-do editor: Cancel leading, the single confirm action trailing.
                 ToolbarItem(placement: .cancellationAction) {
                     cancelButton
                 }
-                if usesToolbarSave {
-                    ToolbarItem(placement: .confirmationAction) {
-                        toolbarSaveButton
-                    }
-                }
-                if focusedField != nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            draft.focusedField = nil
-                            focusedField = nil
-                        } label: {
-                            Label("완료", systemImage: "keyboard.chevron.compact.down")
-                        }
-                        .accessibilityIdentifier("todo.add.dismissKeyboard")
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    toolbarSaveButton
                 }
                 #endif
             }
@@ -322,11 +287,6 @@ struct AddTodoView: View {
             }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { geometry in
-            geometry.size.height
-        } action: { height in
-            editorHeight = height
-        }
         .modifier(AddTodoEditorPresentation(isRoomy: usesRoomyEditor))
         .interactiveDismissDisabled(draft.isSaving)
         .alert(
@@ -373,13 +333,12 @@ struct AddTodoView: View {
         horizontalSizeClass == .regular
         #endif
     }
-    private var usesToolbarSave: Bool {
-        // The Duo cover can be short while still reporting a regular vertical size class.
-        // Keep Save out of the keyboard-reduced form viewport on short presentations.
-        usesRoomyEditor || tutorial?.isActive == true || verticalSizeClass == .compact
-            || (editorHeight > 0 && editorHeight < 680)
-    }
 
+
+    private func dismissKeyboard() {
+        draft.focusedField = nil
+        focusedField = nil
+    }
 
     private var canSave: Bool {
         !draft.isSaving && !draft.hasSaved && !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

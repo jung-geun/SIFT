@@ -386,6 +386,11 @@ enum TodoListOrdering {
 struct TodoListView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// Phone landscape: keep the header to one bar, like Camera only re-orients what it must.
+    /// Search collapses to a toolbar button and the filter/tag chip rows fold into one menu.
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \Todo.createdAt, order: .reverse) private var todos: [Todo]
     @Query(sort: \Persona.updatedAt, order: .reverse) private var personas: [Persona]
@@ -434,6 +439,7 @@ struct TodoListView: View {
     @State private var lastNotificationSignature: TodoNotificationSignature?
 
     @State private var globalSearchText = ""
+    @State private var isSearchPresented = false
 #if DEBUG
     @State private var calendarRefreshCount = 0
 #endif
@@ -572,7 +578,8 @@ struct TodoListView: View {
             }
                 .searchable(
                     text: $globalSearchText,
-                    placement: .navigationBarDrawer(displayMode: .always),
+                    isPresented: $isSearchPresented,
+                    placement: isCompactHeight ? .toolbar : .navigationBarDrawer(displayMode: .always),
                     prompt: Text(AppLanguage.localized(
                         "search.prompt",
                         defaultValue: "할 일, 메일, 회의 검색",
@@ -580,6 +587,12 @@ struct TodoListView: View {
                         comment: "Global search prompt."
                     ))
                 )
+                .searchToolbarBehavior(isCompactHeight ? .minimize : .automatic)
+                // Switching placement on rotation otherwise leaves an empty search activated,
+                // hiding the title and toolbar. Keep a search the user is actually typing.
+                .onChange(of: verticalSizeClass) { _, _ in
+                    if globalSearchText.isEmpty { isSearchPresented = false }
+                }
                 .overlay {
                     if let globalSearchAppContainer,
                        let globalSearchEmailContainer,
@@ -762,10 +775,13 @@ struct TodoListView: View {
 
     private var todoBoard: some View {
         VStack(spacing: 0) {
-            #if !targetEnvironment(macCatalyst)
-            boardCategoryBar
-            #endif
-            tagFilterRow
+            // Compact height folds these rows into the toolbar filter menu and More menu.
+            if !isCompactHeight {
+                #if !targetEnvironment(macCatalyst)
+                boardCategoryBar
+                #endif
+                tagFilterRow
+            }
             TodoBoardView(
                 todos: Self.applyingTag(selectedTag, to: todos),
                 showActiveColumn: $showActiveColumn,
@@ -908,7 +924,9 @@ struct TodoListView: View {
 
     private var todoList: some View {
         VStack(spacing: 0) {
-            filterBar
+            if !isCompactHeight {
+                filterBar
+            }
             todoRows
         }
         .background(AppTheme.canvas)
@@ -1238,8 +1256,80 @@ struct TodoListView: View {
         return settingsButtonNeedsTutorialGlow
     }
 
+    /// One menu stands in for the filter and tag chip rows when vertical space is scarce.
+    private var compactFilterMenu: some View {
+        Menu {
+            if !(horizontalSizeClass == .regular && isBoardMode) {
+                Picker(selection: Binding(
+                    get: { filter },
+                    set: { new in withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { filter = new } }
+                )) {
+                    ForEach(TodoFilter.allCases, id: \.self) { f in
+                        Text(compactFilterTitle(f)).tag(f)
+                    }
+                } label: {
+                    Text(AppLanguage.localized("todo.filter.menu", defaultValue: "필터", language: .current, comment: "Compact-height filter menu."))
+                }
+                .pickerStyle(.inline)
+            }
+            if !allTagNames.isEmpty || selectedTag != nil {
+                Picker(selection: Binding(
+                    get: { selectedTag },
+                    set: { new in withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { selectedTag = new } }
+                )) {
+                    Text(AppLanguage.localized("todo.tag.all", defaultValue: "모든 태그", language: .current, comment: "Clears the tag filter."))
+                        .tag(String?.none)
+                    ForEach(allTagNames, id: \.self) { tag in
+                        Text("#\(tag)").tag(String?.some(tag))
+                    }
+                } label: {
+                    Text(AppLanguage.localized("todo.tag.menu", defaultValue: "태그", language: .current, comment: "Compact-height tag filter section."))
+                }
+                .pickerStyle(.inline)
+            }
+        } label: {
+            // Toolbars collapse a Label to its icon; keep the current choice readable.
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease")
+                Text(compactFilterLabel)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityLabel(AppLanguage.localized("todo.filter.menu", defaultValue: "필터", language: .current, comment: "Compact-height filter menu."))
+        .accessibilityValue(compactFilterLabel)
+        .accessibilityIdentifier("todo.compactFilterMenu")
+    }
+
+    private func compactFilterTitle(_ f: TodoFilter) -> String {
+        let count = switch f {
+        case .active: activeCount
+        case .overdue: overdueCount
+        case .review: reviewCount
+        default: 0
+        }
+        return count > 0 ? "\(f.localizedTitle) \(count)" : f.localizedTitle
+    }
+
+    private var compactFilterLabel: String {
+        let base = horizontalSizeClass == .regular && isBoardMode
+            ? AppLanguage.localized("todo.tag.all", defaultValue: "모든 태그", language: .current, comment: "Clears the tag filter.")
+            : compactFilterTitle(filter)
+        guard let selectedTag else { return base }
+        return horizontalSizeClass == .regular && isBoardMode ? "#\(selectedTag)" : "\(base) · #\(selectedTag)"
+    }
+
+    /// Board mode with no tags has nothing to fold: column visibility already lives in More.
+    private var showsCompactFilterMenu: Bool {
+        isCompactHeight && (!(horizontalSizeClass == .regular && isBoardMode) || !allTagNames.isEmpty || selectedTag != nil)
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if showsCompactFilterMenu {
+            ToolbarItem(placement: .topBarLeading) {
+                compactFilterMenu
+            }
+        }
         if horizontalSizeClass == .regular || tutorial?.currentStep == .autoSort {
             ToolbarItem(placement: .topBarTrailing) {
                 #if targetEnvironment(macCatalyst)
@@ -1309,33 +1399,23 @@ struct TodoListView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                // Settings leads so it stays visible when the board options make the menu
+                // taller than a landscape phone screen.
+                Button {
+                    guard canOpenSettingsDuringTutorial else { return }
+                    NotificationCenter.default.post(name: .settingsRequested, object: nil)
+                } label: {
+                    Label(
+                        AppLanguage.localized("todo.settings.accessibilityLabel", defaultValue: "설정", language: .current, comment: "Settings button."),
+                        systemImage: "gear"
+                    )
+                    .appTutorialGlow(settingsButtonNeedsTutorialGlow)
+                }
+                .disabled(!canOpenSettingsDuringTutorial)
+                .accessibilityIdentifier("todo.settingsButton")
+
                 if horizontalSizeClass == .regular {
-                    if isBoardMode {
-                        Section(AppLanguage.localized("board.columns.title", defaultValue: "보드 컬럼 표시", language: .current, comment: "Board columns")) {
-                            Toggle(isOn: $showActiveColumn) {
-                                Label(TodoFilter.active.localizedTitle, systemImage: "play.circle")
-                            }
-                            Toggle(isOn: $showOverdueColumn) {
-                                Label(TodoFilter.overdue.localizedTitle, systemImage: "exclamationmark.circle")
-                            }
-                            Toggle(isOn: $showReviewColumn) {
-                                Label(TodoFilter.review.localizedTitle, systemImage: "tray.full")
-                            }
-                            Toggle(isOn: $showCompletedColumn) {
-                                Label(TodoFilter.completed.localizedTitle, systemImage: "checkmark.circle")
-                            }
-                        }
-
-                        Section {
-                            Toggle(isOn: $autoHideEmpty) {
-                                Label(
-                                    AppLanguage.localized("board.columns.autoHideEmpty", defaultValue: "빈 컬럼 숨기기", language: .current, comment: "Auto hide empty columns"),
-                                    systemImage: "eye.slash.circle"
-                                )
-                            }
-                        }
-                    }
-
+                    Divider()
                     Section(AppLanguage.localized("board.viewMode.title", defaultValue: "보기 방식", language: .current, comment: "View mode toggle")) {
                         Button {
                             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { isBoardMode = true }
@@ -1356,33 +1436,55 @@ struct TodoListView: View {
                         }
                     }
 
-                    if isBoardMode && !areAllColumnsVisible {
-                        Section {
-                            Button(AppLanguage.localized("board.columns.showAll", defaultValue: "모든 컬럼 표시", language: .current, comment: "Show all columns")) {
-                                withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
-                                    showActiveColumn = true
-                                    showOverdueColumn = true
-                                    showReviewColumn = true
-                                    showCompletedColumn = true
+                    // Column options fold into one submenu so the menu fits a landscape phone.
+                    if isBoardMode {
+                        Menu {
+                            Section {
+                                Toggle(isOn: $showActiveColumn) {
+                                    Label(TodoFilter.active.localizedTitle, systemImage: "play.circle")
+                                }
+                                Toggle(isOn: $showOverdueColumn) {
+                                    Label(TodoFilter.overdue.localizedTitle, systemImage: "exclamationmark.circle")
+                                }
+                                Toggle(isOn: $showReviewColumn) {
+                                    Label(TodoFilter.review.localizedTitle, systemImage: "tray.full")
+                                }
+                                Toggle(isOn: $showCompletedColumn) {
+                                    Label(TodoFilter.completed.localizedTitle, systemImage: "checkmark.circle")
                                 }
                             }
+
+                            Section {
+                                Toggle(isOn: $autoHideEmpty) {
+                                    Label(
+                                        AppLanguage.localized("board.columns.autoHideEmpty", defaultValue: "빈 컬럼 숨기기", language: .current, comment: "Auto hide empty columns"),
+                                        systemImage: "eye.slash.circle"
+                                    )
+                                }
+                            }
+
+                            if !areAllColumnsVisible {
+                                Section {
+                                    Button(AppLanguage.localized("board.columns.showAll", defaultValue: "모든 컬럼 표시", language: .current, comment: "Show all columns")) {
+                                        withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                                            showActiveColumn = true
+                                            showOverdueColumn = true
+                                            showReviewColumn = true
+                                            showCompletedColumn = true
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                AppLanguage.localized("board.columns.title", defaultValue: "보드 컬럼 표시", language: .current, comment: "Board columns"),
+                                systemImage: "rectangle.split.3x1"
+                            )
                         }
+                        .accessibilityIdentifier("todo.boardColumnsMenu")
                     }
-                    Divider()
                 }
 
-                Button {
-                    guard canOpenSettingsDuringTutorial else { return }
-                    NotificationCenter.default.post(name: .settingsRequested, object: nil)
-                } label: {
-                    Label(
-                        AppLanguage.localized("todo.settings.accessibilityLabel", defaultValue: "설정", language: .current, comment: "Settings button."),
-                        systemImage: "gear"
-                    )
-                    .appTutorialGlow(settingsButtonNeedsTutorialGlow)
-                }
-                .disabled(!canOpenSettingsDuringTutorial)
-                .accessibilityIdentifier("todo.settingsButton")
 
                 if horizontalSizeClass != .regular && tutorial?.isActive != true {
                     Button {

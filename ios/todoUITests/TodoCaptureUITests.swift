@@ -30,7 +30,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
         }
 
         step("명시적으로 저장하지 않은 초안이 목록에 나타나지 않음") {
-            XCTAssertFalse(app.staticTexts[draftTitle].waitForExistence(timeout: 3), "저장하지 않은 초안이 할 일로 생성됐습니다.")
+            XCTAssertFalse(labeled(draftTitle).waitForExistence(timeout: 3), "저장하지 않은 초안이 할 일로 생성됐습니다.")
         }
     }
 
@@ -47,7 +47,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
         }
 
         step("기한을 강제하지 않고 진행중 목록에 표시") {
-            let rowTitle = app.staticTexts[taskTitle]
+            let rowTitle = labeled(taskTitle)
             tap(rowTitle, message: "저장한 할 일이 목록에 나타나지 않았습니다.")
             let deadlineToggle = app.switches["마감 시각 설정"]
             require(deadlineToggle, message: "할 일 상세에서 기한을 확인할 수 없습니다.")
@@ -74,7 +74,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
         let title = app.textFields["todo.add.titleField"]
         tap(title, message: "제목 입력란이 없습니다.")
         title.typeText(draftTitle)
-        tap(app.buttons["todo.add.dismissKeyboard"], message: "키보드 닫기 버튼이 없습니다.")
+        title.typeText("\n")
         tap(app.buttons["todo.add.moreOptions"], message: "추가 옵션이 없습니다.")
         let form = app.descendants(matching: .any)["todo.add.form"].firstMatch
         let tags = app.textFields["todo.add.tagsField"]
@@ -83,7 +83,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
         tags.typeText("저장하지 않음")
         tap(app.navigationBars["새 할 일"].buttons["취소"], message: "취소 버튼이 없습니다.")
         XCTAssertFalse(title.exists)
-        XCTAssertFalse(app.staticTexts[draftTitle].waitForExistence(timeout: 3), "취소한 초안이 저장됐습니다.")
+        XCTAssertFalse(labeled(draftTitle).waitForExistence(timeout: 3), "취소한 초안이 저장됐습니다.")
     }
 
     private func exerciseExpandedOptions(
@@ -102,7 +102,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
         let title = app.textFields["todo.add.titleField"]
         tap(title, message: "제목 입력란이 없습니다.")
         title.typeText(taskTitle)
-        tap(app.buttons["todo.add.dismissKeyboard"], message: "키보드 닫기 버튼이 없습니다.")
+        title.typeText("\n")
 
         if landscape {
             XCUIDevice.shared.orientation = .landscapeLeft
@@ -173,7 +173,7 @@ final class TodoCaptureUITests: SIFTUITestCase {
             tap(save, message: "키보드 위의 저장 버튼을 누를 수 없습니다.")
             let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: title)
             XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
-            require(app.staticTexts[taskTitle], message: "명시적으로 저장한 할 일이 없습니다.")
+            require(labeled(taskTitle), message: "명시적으로 저장한 할 일이 없습니다.")
         }
     }
 
@@ -181,11 +181,9 @@ final class TodoCaptureUITests: SIFTUITestCase {
         func hasVisibleTapTarget() -> Bool {
             guard element.exists, element.isHittable else { return false }
             let top = max(form.frame.minY, app.navigationBars["새 할 일"].frame.maxY)
-            let saveTop = app.buttons["todo.add.saveButton"].frame.minY
-            let bottom = saveTop > top ? min(form.frame.maxY, saveTop) : form.frame.maxY
-            return element.frame.midY > top && element.frame.midY < bottom
+            return element.frame.midY > top && element.frame.midY < form.frame.maxY
         }
-        // A partially visible label can be hittable while the switch thumb is below the pinned Save bar.
+        // A partially visible label can be hittable while the switch thumb is still off screen.
         // Bounded drags also avoid skipping short rows in landscape.
         for _ in 0..<16 where !hasVisibleTapTarget() {
             let above = element.exists && element.frame.midY < app.navigationBars["새 할 일"].frame.maxY

@@ -152,6 +152,11 @@ class SIFTUITestCase: XCTestCase {
         require(app.buttons["settings.closeButton"], message: "Settings 화면이 열리지 않았습니다.")
     }
 
+    /// A to-do row is one button, so its title can surface as the button's label rather than a static text.
+    func labeled(_ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
     func replaceText(in element: XCUIElement, with text: String) {
         tap(element, message: "텍스트 입력 필드를 찾지 못했습니다.")
         element.typeKey("a", modifierFlags: .command)
