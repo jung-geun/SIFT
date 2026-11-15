@@ -81,8 +81,12 @@ final class TodoLifecycleUITests: SIFTUITestCase {
             throw XCTSkip("Board detail navigation requires an iPad regular-width destination.")
         }
         tap(app.buttons["todo.moreActionsMenu"], message: "보드 보기 메뉴를 열 수 없습니다.")
-        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "보드 보기")).firstMatch,
-            message: "보드 보기로 전환할 수 없습니다.")
+        let boardOption = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "보드 보기")).firstMatch
+        // Wide but compact-width screens (a non-Max phone in landscape) have no board mode.
+        guard boardOption.waitForExistence(timeout: 2) else {
+            throw XCTSkip("Board mode needs a regular-width window.")
+        }
+        tap(boardOption, message: "보드 보기로 전환할 수 없습니다.")
         let original = "보드 상세 원본"
         let edited = "보드에서 수정한 할 일"
         let notes = "보드 메뉴에서 저장한 메모"

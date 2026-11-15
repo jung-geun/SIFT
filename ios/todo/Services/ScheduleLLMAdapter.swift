@@ -113,12 +113,12 @@ enum ScheduleLLMAdapter {
             }
 
             let scoring = taskDict["scoring"] as? [String: Any] ?? [:]
-            let axes = AxisScores(
+            let axes = DeadlineFloor.axes(AxisScores(
                 deadlineProximity: scoreValue(scoring["deadline_proximity"], defaultValue: 2.0),
                 urgency: scoreValue(scoring["urgency"], defaultValue: 5.0),
                 importance: scoreValue(scoring["task_importance"], defaultValue: 5.0),
                 chaining: scoreValue(scoring["task_chaining"], defaultValue: 2.0)
-            )
+            ), dueDate: todo.dueDate, now: Date())
             let score = ScheduleScorer.normalizedScore(axes, weights: weights)
 
             let reasoning = taskDict["reasoning"] as? [String: Any] ?? [:]

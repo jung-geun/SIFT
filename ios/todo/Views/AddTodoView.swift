@@ -216,7 +216,7 @@ struct AddTodoView: View {
             .appFormStyle()
             .font(.body)
             .accessibilityIdentifier("todo.add.form")
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let tutorial {
                     AppTutorialTipHost(tutorial: tutorial, screen: .addTodo)

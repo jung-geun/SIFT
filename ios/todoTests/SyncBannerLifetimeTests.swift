@@ -19,4 +19,20 @@ struct AsyncDeadlineTests {
             }
         }
     }
+
+    @Test("Resumes promptly with CancellationError when the caller cancels hung work")
+    func resumesOnCallerCancellation() async throws {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let caller = Task {
+            try await AsyncDeadline.run(.seconds(30)) {
+                Thread.sleep(forTimeInterval: 1)
+                return 1
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        caller.cancel()
+        await #expect(throws: CancellationError.self) { try await caller.value }
+        #expect(clock.now - start < .milliseconds(900))
+    }
 }

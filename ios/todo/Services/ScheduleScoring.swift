@@ -78,3 +78,26 @@ nonisolated enum ScheduleScorer {
         min(1.0, total(axes, weights: weights) / 10.0)
     }
 }
+
+// MARK: - Deadline floor
+
+/// A model may explain "overdue" yet return a low number. The deadline is a fact the app
+/// already knows, so its share of the score never drops below what the rules give it.
+nonisolated enum DeadlineFloor {
+    /// Axes with deadline and urgency raised to at least the rule-based values for `dueDate`.
+    static func axes(_ axes: AxisScores, dueDate: Date?, now: Date) -> AxisScores {
+        let deadline = RuleBasedPriorityAnalyzer.deadlineScore(dueDate, now: now)
+        var floored = axes
+        floored.deadlineProximity = max(axes.deadlineProximity, deadline)
+        floored.urgency = max(axes.urgency, min(10, deadline * 0.7))
+        return floored
+    }
+
+    /// Single 0...1 model score raised to the share the deadline alone earns under the rules.
+    /// Undated to-dos and the importance/chaining share stay entirely the model's judgement.
+    static func score(_ score: Double, dueDate: Date?, now: Date, weights: ScheduleWeights = .init()) -> Double {
+        guard dueDate != nil else { return score }
+        let deadlineOnly = axes(AxisScores(deadlineProximity: 0, urgency: 0, importance: 0, chaining: 0), dueDate: dueDate, now: now)
+        return min(1, max(score, ScheduleScorer.normalizedScore(deadlineOnly, weights: weights)))
+    }
+}

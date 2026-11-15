@@ -38,11 +38,21 @@ struct OpenTodoAction {
     func callAsFunction(_ todo: Todo) { open(todo) }
 }
 
+private struct AnalyzingTodoKey: EnvironmentKey {
+    static let defaultValue: Set<UUID> = []
+}
+
 private struct OpenTodoKey: EnvironmentKey {
     static let defaultValue = OpenTodoAction { _ in }
 }
 
 extension EnvironmentValues {
+    /// To-dos the AI pass is analyzing right now (one per request, or every pending one in a batch).
+    var analyzingTodoIDs: Set<UUID> {
+        get { self[AnalyzingTodoKey.self] }
+        set { self[AnalyzingTodoKey.self] = newValue }
+    }
+
     var openTodo: OpenTodoAction {
         get { self[OpenTodoKey.self] }
         set { self[OpenTodoKey.self] = newValue }
@@ -51,6 +61,7 @@ extension EnvironmentValues {
 
 private struct TodoRowView: View {
     @Environment(\.openTodo) private var openTodo
+    @Environment(\.analyzingTodoIDs) private var analyzingTodoIDs
     let todo: Todo
     var onToggleComplete: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
@@ -140,7 +151,13 @@ private struct TodoRowView: View {
 
             Spacer(minLength: 0)
 
-            if todo.hasSuccessfulAIAnalysis {
+            if analyzingTodoIDs.contains(todo.id) {
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.accent)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    .accessibilityLabel(AppLanguage.localized("todo.row.analyzing", defaultValue: "AI 분석 중", language: .current, comment: "Row is being analyzed by AI."))
+            } else if todo.hasSuccessfulAIAnalysis {
                 Image(systemName: "sparkles")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -434,6 +451,15 @@ struct TodoListView: View {
         comment: "Initial AI prioritization progress."
     )
     @State private var prioritizingProgressValue: Double? = nil
+    /// The pass in flight, so the banner can cancel it.
+    @State private var prioritizeTask: Task<Void, Never>?
+    /// Rows currently being analyzed; each shows a live indicator in place.
+    @State private var analyzingTodoIDs: Set<UUID> = []
+    /// Measured seconds per to-do from earlier passes, so the first wait already has an estimate.
+    @AppStorage("pieroot.todo.ai.secondsPerItem") private var prioritizeSecondsPerItem: Double = 5
+    @State private var prioritizeStartedAt: Date?
+    @State private var prioritizeCompleted = 0
+    @State private var prioritizeTotal = 0
     @State private var showAFMError = false
     @State private var saveError: String?
     @State private var lastNotificationSignature: TodoNotificationSignature?
@@ -626,11 +652,12 @@ struct TodoListView: View {
                             iCloudSyncBanner
                                 .transition(reduceMotion ? .identity : .opacity)
                         }
-                        if showPrioritizingIndicator {
-                            prioritizingBanner
-                        }
                     }
                     .allowsHitTesting(false)
+                    if showPrioritizingIndicator {
+                        prioritizingBanner
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
                 .padding(.bottom, 8)
             }
@@ -680,7 +707,7 @@ struct TodoListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .tutorialRunPrioritizeRequested)) { _ in
             let activeTodos = TodoPriorityScope.candidates(from: todos)
             guard !isPrioritizing, !activeTodos.isEmpty else { return }
-            Task { await runPrioritize() }
+            startPrioritize()
         }
         .onAppear {
             tutorial?.handleTodoListAppeared()
@@ -745,7 +772,7 @@ struct TodoListView: View {
             isPresented: $showAFMError
         ) {
             Button(AppLanguage.localized("action.retry", defaultValue: "다시 시도", language: .current, comment: "Retry action.")) {
-                Task { await runPrioritize() }
+                startPrioritize()
             }
             Button(AppLanguage.localized("action.cancel", defaultValue: "취소", language: .current, comment: "Cancel action."), role: .cancel) {}
         } message: {
@@ -768,6 +795,7 @@ struct TodoListView: View {
         // discards unsaved draft edits, the same as Cancel: nothing reaches the store until Save.
         // iPad uses a sheet, not a popover: a popover is too small for the full editor form.
         .environment(\.openTodo, OpenTodoAction { editingTodo = $0 })
+        .environment(\.analyzingTodoIDs, analyzingTodoIDs)
         .modifier(TodoEditorPresentation(editingTodo: $editingTodo))
     }
 
@@ -1054,38 +1082,88 @@ struct TodoListView: View {
     }
 
     private var prioritizingBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Group {
-                if let prioritizingProgressValue {
-                    ProgressView(value: prioritizingProgressValue)
-                        .controlSize(.small)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.title3)
+                .foregroundStyle(AppTheme.accent)
+                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(prioritizingStatusText)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    if prioritizeTotal > 0 {
+                        Text("\(prioritizeCompleted)/\(prioritizeTotal)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                    }
+                }
+                // A batch request reports nothing until it returns; advance the bar on the
+                // measured pace so the wait never looks frozen, and never past the real result.
+                TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: prioritizeDisplayedProgress(now: context.date))
+                            .animation(reduceMotion ? nil : .linear(duration: 0.25), value: prioritizeDisplayedProgress(now: context.date))
+                        Text(prioritizeRemainingText(now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
             }
-            .frame(width: 28)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(prioritizingStatusText)
-                    .font(.subheadline.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(
-                    AppLanguage.localized(
-                        "todo.priority.backgroundWarning",
-                        defaultValue: "앱을 나가거나 화면을 끄면 분석이 중단됩니다",
-                        language: .current,
-                        comment: "Background analysis warning."
-                    )
-                )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            // Status reads as one element; the cancel button stays its own control.
+            .accessibilityElement(children: .combine)
+            Button {
+                prioritizeTask?.cancel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(AppLanguage.localized("action.cancel", defaultValue: "취소", language: .current, comment: "Cancel AI prioritization."))
+            .accessibilityIdentifier("todo.prioritize.cancel")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+        .padding(.leading, 16)
+        .padding(.trailing, 4)
+        .padding(.vertical, 12)
         .frame(maxWidth: 560, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
         .padding(.horizontal, 24)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("todo.prioritize.banner")
+    }
+
+    private var prioritizeExpectedSeconds: Double {
+        max(2, prioritizeSecondsPerItem * Double(max(1, prioritizeTotal)))
+    }
+
+    private func prioritizeDisplayedProgress(now: Date) -> Double {
+        let real = prioritizingProgressValue ?? 0
+        guard let start = prioritizeStartedAt, real < 1 else { return real }
+        // Eases toward 90%: fast at first, never claiming completion it has not reached.
+        let estimate = 0.9 * (1 - exp(-now.timeIntervalSince(start) / prioritizeExpectedSeconds))
+        return max(real, estimate)
+    }
+
+    /// Counts down from the measured pace; once over time, says so instead of showing a stale number.
+    private func prioritizeRemainingText(now: Date) -> String {
+        if prioritizeTotal > 0, prioritizeCompleted >= prioritizeTotal { return "" }
+        guard let start = prioritizeStartedAt, prioritizeTotal > prioritizeCompleted else {
+            return AppLanguage.localized("todo.priority.backgroundWarning", defaultValue: "앱을 나가거나 화면을 끄면 분석이 중단됩니다", language: .current, comment: "Background analysis warning.")
+        }
+        let elapsed = now.timeIntervalSince(start)
+        let perItem = prioritizeCompleted > 0 ? elapsed / Double(prioritizeCompleted) : prioritizeSecondsPerItem
+        let remaining = perItem * Double(prioritizeTotal - prioritizeCompleted) - (prioritizeCompleted > 0 ? 0 : elapsed)
+        guard remaining >= 1 else {
+            return AppLanguage.localized("todo.ai.almostDone", defaultValue: "거의 다 됐습니다…", language: .current, comment: "AI prioritization is past its estimate.")
+        }
+        return String(format: AppLanguage.localized("todo.ai.remaining", defaultValue: "약 %d초 남음", language: .current, comment: "Estimated seconds left in AI prioritization."), Int(remaining.rounded()))
     }
 
     private func appUpdateBanner(_ updateInfo: AppUpdateInfo) -> some View {
@@ -1340,14 +1418,14 @@ struct TodoListView: View {
                     systemImage: "sparkles", accessibilityIdentifier: "todo.prioritizeButton"
                 ) {
                     tutorial?.handlePrioritizeTriggered()
-                    Task { await runPrioritize() }
+                    startPrioritize()
                 }
                 .disabled(isPrioritizing || !todos.contains { !$0.isCompleted && $0.triage == .todo })
                 .appTutorialGlow(tutorial?.currentStep == .autoSort)
                 #else
                 Button {
                     tutorial?.handlePrioritizeTriggered()
-                    Task { await runPrioritize() }
+                    startPrioritize()
                 } label: {
                     Label(
                         AppLanguage.localized("action.prioritize", defaultValue: "AI 정리", language: .current, comment: "Prioritize with AI action."),
@@ -1488,7 +1566,7 @@ struct TodoListView: View {
 
                 if horizontalSizeClass != .regular && tutorial?.isActive != true {
                     Button {
-                        Task { await runPrioritize() }
+                        startPrioritize()
                     } label: {
                         Label(
                             AppLanguage.localized("action.prioritize", defaultValue: "AI 정리", language: .current, comment: "Prioritize with AI action."),
@@ -1664,11 +1742,18 @@ struct TodoListView: View {
         return ReminderTiming.automaticOffset(dueDate: dueDate)
     }
 
+    /// Starts one pass and keeps a handle so the banner can cancel it.
+    private func startPrioritize() {
+        // Claim synchronously: the task body runs a turn later, so a double tap must not pass twice.
+        guard !isPrioritizing else { return }
+        isPrioritizing = true
+        prioritizeTask = Task { await runPrioritize() }
+    }
+
     private func runPrioritize() async {
         let routingDecision = BetaFeaturePolicy().routingDecision(for: .standardAnalysis)
         let activeTodos = TodoPriorityScope.candidates(from: todos)
         
-        isPrioritizing = true
         let routingName: String
         switch routingDecision {
         case .rules:
@@ -1685,10 +1770,16 @@ struct TodoListView: View {
         #if DEBUG
         print("[TodoListView] priority rules tapped, route=\(routingName), activeTodos=\(activeTodos.count)")
         #endif
+        prioritizeStartedAt = Date()
+        prioritizeCompleted = 0
+        prioritizeTotal = activeTodos.count
         withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { showPrioritizingIndicator = true }
         defer {
             isPrioritizing = false
             prioritizingProgressValue = nil
+            analyzingTodoIDs = []
+            prioritizeStartedAt = nil
+            prioritizeTask = nil
             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { showPrioritizingIndicator = false }
         }
 
@@ -1717,24 +1808,33 @@ struct TodoListView: View {
                             prioritizingProgressValue = total > 0 ? 0 : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.preparing", defaultValue: "%@ 준비 중…", language: .current, comment: "AI prioritization progress."), provider)
                         case .requesting(let index, let total, let title, let provider):
+                            // Per-item requests name one to-do; a batch names none, so mark every pending row.
+                            let pending = activeTodos.filter { !appliedResultIDs.contains($0.id) }
+                            let named = pending.filter { $0.title == title }
+                            analyzingTodoIDs = Set((named.isEmpty ? pending : [named[0]]).map(\.id))
                             prioritizingProgressValue = total > 0 ? Double(max(0, index - 1)) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.requesting", defaultValue: "%@ 요청 %d/%d: %@", language: .current, comment: "AI prioritization progress."), provider, index, total, title)
-                        case .received(let index, let total, let title, let provider):
+                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.thinking", defaultValue: "%@로 우선순위 판단 중…", language: .current, comment: "AI prioritization progress: engine is deciding."), provider)
+                        case .received(let index, let total, _, _):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.received", defaultValue: "%@ 응답 %d/%d: %@", language: .current, comment: "AI prioritization progress."), provider, index, total, title)
+                            prioritizingStatusText = AppLanguage.localized("todo.ai.applyingShort", defaultValue: "결과 반영 중…", language: .current, comment: "AI prioritization progress: applying results.")
                         case .fallback(let from, let to, let reason):
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.fallback", defaultValue: "%@ 실패 → %@: %@", language: .current, comment: "AI prioritization progress."), from, to, reason)
                         case .applying(let index, let total, let title):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.applying", defaultValue: "결과 적용 %d/%d: %@", language: .current, comment: "AI prioritization progress."), index, total, title)
-                        case .result(let result, let index, let total, let title):
+                        case .result(let result, let index, let total, _):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.result", defaultValue: "%@ 반영 %d/%d: %@", language: .current, comment: "AI prioritization progress."), result.engine.displayName(language: .current), index, total, title)
                             if !appliedResultIDs.contains(result.todoID) {
-                                applyPriorityResult(result, in: activeTodos)
+                                // Rows move into their new place as each result lands.
+                                withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                                    applyPriorityResult(result, in: activeTodos)
+                                }
                                 appliedResultIDs.insert(result.todoID)
+                                analyzingTodoIDs.remove(result.todoID)
+                                prioritizeCompleted = appliedResultIDs.count
                             }
                         case .completed(let finalProvider, let total):
+                            analyzingTodoIDs = []
                             prioritizingProgressValue = total > 0 ? 1 : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.completed", defaultValue: "%@ 완료 (%d개)", language: .current, comment: "AI prioritization progress."), finalProvider, total)
                         }
@@ -1743,12 +1843,29 @@ struct TodoListView: View {
             }
             passFinished.value = true
             guard CalendarService.taskAnalysisCalendarIDs() == analysisSelection else { return }
-            for result in results where !appliedResultIDs.contains(result.todoID) {
-                applyPriorityResult(result, in: activeTodos)
-                appliedResultIDs.insert(result.todoID)
+            withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                for result in results where !appliedResultIDs.contains(result.todoID) {
+                    applyPriorityResult(result, in: activeTodos)
+                    appliedResultIDs.insert(result.todoID)
+                }
             }
             // Finish only after streamed and final results survive app termination.
             try modelContext.save()
+            // Hold the finished state briefly so a fast pass reads as a result, not a flicker.
+            prioritizingProgressValue = 1
+            prioritizeCompleted = prioritizeTotal
+            analyzingTodoIDs = []
+            if let start = prioritizeStartedAt, !appliedResultIDs.isEmpty,
+               !results.contains(where: { $0.engine == .heuristic }) {
+                // Rule passes finish in milliseconds; only model passes teach the wait estimate.
+                let measured = Date().timeIntervalSince(start) / Double(appliedResultIDs.count)
+                prioritizeSecondsPerItem = prioritizeSecondsPerItem * 0.5 + measured * 0.5
+            }
+            prioritizingStatusText = String(
+                format: AppLanguage.localized("todo.ai.done", defaultValue: "정리 완료 · %d개", language: .current, comment: "AI prioritization finished."),
+                appliedResultIDs.count
+            )
+            try? await Task.sleep(for: .milliseconds(900))
         } catch is CancellationError {
             passFinished.value = true
             return

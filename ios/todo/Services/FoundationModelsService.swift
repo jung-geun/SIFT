@@ -285,6 +285,11 @@ struct FoundationModelsService {
         let indexMap: [String: UUID] = Dictionary(
             uniqueKeysWithValues: indexedTodos.map { (String($0.idx), $0.todo.id) }
         )
+        let dueDates: [UUID: Date] = Dictionary(
+            indexedTodos.compactMap { entry in entry.todo.dueDate.map { (entry.todo.id, $0) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let now = Date()
 
         // E-1: fmBatchSize 단위로 분할 — 배치당 transcript가 컨텍스트 창 내에 수렴
         let batches: [[(idx: Int, todo: Todo)]] = stride(from: 0, to: indexedTodos.count, by: fmBatchSize).map {
@@ -337,7 +342,7 @@ struct FoundationModelsService {
                 let recommendedTime: Date? = r.recommendedISO.isEmpty ? nil : AppDateFormat.parseLLMDate(r.recommendedISO)
                 allResults.append(PriorityResult(
                     todoID: uuid,
-                    score: max(0.01, min(1.0, r.score)),
+                    score: DeadlineFloor.score(max(0.01, min(1.0, r.score)), dueDate: dueDates[uuid], now: now),
                     reason: r.reason,
                     detail: r.detail,
                     needsNotification: r.needsNotification,

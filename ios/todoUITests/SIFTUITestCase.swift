@@ -79,6 +79,8 @@ class SIFTUITestCase: XCTestCase {
     }
 
     func launch(_ configuration: LaunchConfiguration = LaunchConfiguration()) {
+        // A physical phone keeps whatever orientation it was left in; tests that rotate do so after launch.
+        XCUIDevice.shared.orientation = .portrait
         var arguments = [
             "-ApplePersistenceIgnoreState", "YES",
             "-AppleLanguages", configuration.language.appleLanguages,

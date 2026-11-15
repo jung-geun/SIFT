@@ -37,6 +37,13 @@ final class AppTutorialUITests: SIFTUITestCase {
         notes.typeText(notesText)
         XCTAssertEqual(notes.value as? String, notesText, "단계 전환이 입력 중인 메모를 끊었습니다.")
 
+        // On a device the software keyboard covers the form; any scroll of the form dismisses it.
+        let tutorialForm = app.descendants(matching: .any)["todo.add.form"].firstMatch
+        // Drag up a little: dragging down at the top would dismiss the whole sheet instead.
+        if app.keyboards.firstMatch.exists {
+            tutorialForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+                .press(forDuration: 0.05, thenDragTo: tutorialForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38)))
+        }
         let due = app.switches["todo.add.dueDateToggle"]
         requireHittable(due, message: "마감 안내의 실제 스위치에 접근할 수 없습니다.")
         due.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
