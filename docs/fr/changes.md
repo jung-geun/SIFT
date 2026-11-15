@@ -10,6 +10,17 @@ description: Nouvelles fonctions, améliorations et corrections de SIFT, version
 
 # Nouveautés
 
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### Tâches, iCloud, réunions et IA
+
+- Le nombre de tâches en cours est affiché et les rappels ne sont reprogrammés qu’en cas de changement pertinent des tâches.
+- La confirmation du stockage complet dans iCloud s’affiche dans une feuille défilante, avec moins de détails d’erreur superflus.
+- Les modifications iCloud simultanées sont fusionnées champ par champ et les chemins de fichiers synchronisés sont normalisés.
+- La recherche de tâches et d’e-mails reste disponible lorsque le stockage des réunions est verrouillé ; il se rouvre après déverrouillage.
+- La progression du tri par IA et l’évaluation des échéances sont améliorées ; les éditeurs et l’affichage paysage ont aussi été ajustés.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 

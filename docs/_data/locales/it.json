@@ -181,6 +181,16 @@
         "Verso iCloud vengono inviati meno dati: i corpi HTML delle email restano su ciascun dispositivo e la cronologia di azioni e controlli più vecchia di 120 giorni viene ripulita automaticamente.",
         "Un ordinamento IA manuale che non risponde termina con un errore dopo 10 minuti, e l'analisi delle email non mostra più il banner di ordinamento."
       ]
+    },
+    "1.0.18": {
+      "summary": "Abbiamo migliorato l'elenco delle attività e le indicazioni su iCloud, il ripristino dell'archivio riunioni e l'avanzamento del riordino IA.",
+      "details": [
+        "Il numero di attività in corso è visibile e i promemoria vengono riprogrammati solo quando cambiano dati pertinenti.",
+        "La conferma per archiviare tutti i dati idonei su iCloud appare in un foglio scorrevole, con meno dettagli di errore superflui.",
+        "Le modifiche iCloud simultanee vengono unite campo per campo e i percorsi dei file sincronizzati vengono normalizzati.",
+        "La ricerca di attività ed email resta disponibile mentre l'archivio riunioni è bloccato; si riapre dopo lo sblocco.",
+        "Abbiamo migliorato il progresso della priorità IA e la valutazione delle scadenze, oltre agli editor e al layout orizzontale."
+      ]
     }
   }
 }

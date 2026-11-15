@@ -10,6 +10,17 @@ description: Nuevas funciones, mejoras y correcciones de errores de cada versió
 
 # Novedades
 
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### Lista de tareas, iCloud, reuniones e IA
+
+- Ahora se muestra el número de tareas en curso y los recordatorios solo se reprograman cuando cambian datos relevantes.
+- La confirmación para guardar todos los datos compatibles en iCloud aparece en una hoja desplazable, con menos detalles de error innecesarios.
+- Los cambios simultáneos de iCloud se combinan campo por campo y se normalizan las rutas de archivos sincronizados.
+- La búsqueda de tareas y correos sigue disponible mientras el almacenamiento de reuniones está bloqueado; se vuelve a abrir al desbloquearlo.
+- Se mejoraron el progreso de la priorización con IA y la puntuación de vencimientos, además de los editores y el diseño horizontal.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 

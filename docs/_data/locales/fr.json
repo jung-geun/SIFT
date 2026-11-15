@@ -181,6 +181,16 @@
         "Moins de données sont envoyées à iCloud : les corps HTML des e-mails restent sur chaque appareil, et l'historique des actions et des audits de plus de 120 jours est nettoyé automatiquement.",
         "Un tri IA manuel qui ne répond plus se termine par une erreur au bout de 10 minutes, et l'analyse des e-mails n'affiche plus la bannière de tri."
       ]
+    },
+    "1.0.18": {
+      "summary": "Nous avons amélioré la liste des tâches et les indications iCloud, la récupération du stockage des réunions et le suivi du tri par IA.",
+      "details": [
+        "Le nombre de tâches en cours est affiché et les rappels ne sont reprogrammés qu’en cas de changement pertinent des tâches.",
+        "La confirmation du stockage complet dans iCloud s’affiche dans une feuille défilante, avec moins de détails d’erreur superflus.",
+        "Les modifications iCloud simultanées sont fusionnées champ par champ et les chemins de fichiers synchronisés sont normalisés.",
+        "La recherche de tâches et d’e-mails reste disponible lorsque le stockage des réunions est verrouillé ; il se rouvre après déverrouillage.",
+        "La progression du tri par IA et l’évaluation des échéances sont améliorées ; les éditeurs et l’affichage paysage ont aussi été ajustés."
+      ]
     }
   }
 }

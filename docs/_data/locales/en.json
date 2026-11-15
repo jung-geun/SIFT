@@ -181,6 +181,16 @@
         "Less data goes to iCloud: HTML mail bodies stay on each device, and behavior and audit history older than 120 days is cleaned up automatically.",
         "A manual AI sort that stops responding ends with an error after 10 minutes, and mail analysis no longer shows the sorting banner."
       ]
+    },
+    "1.0.18": {
+      "summary": "Refined the to-do list and iCloud guidance, and improved meeting-store recovery and live AI prioritization.",
+      "details": [
+        "Active task counts are visible, and reminders are rescheduled only when relevant task data changes.",
+        "Full iCloud-storage consent now appears in a scrollable sheet, with fewer unnecessary error details.",
+        "Concurrent iCloud edits merge field by field, and synced file paths are normalized.",
+        "Task and mail search remain available while the meeting store is locked; the store reopens after unlock.",
+        "AI prioritization now shows progress and clearer due-date scoring; editors and landscape layout are refined."
+      ]
     }
   }
 }

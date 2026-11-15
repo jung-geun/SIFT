@@ -10,6 +10,17 @@ description: Neue Funktionen, Verbesserungen und Fehlerbehebungen in den einzeln
 
 # Änderungen
 
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### Aufgaben, iCloud, Besprechungen und KI
+
+- Die Anzahl aktiver Aufgaben wird angezeigt; Erinnerungen werden nur bei relevanten Aufgabenänderungen neu geplant.
+- Die Zustimmung zur vollständigen iCloud-Speicherung erscheint in einem scrollbaren Blatt; unnötige Fehlerdetails wurden reduziert.
+- Gleichzeitige iCloud-Änderungen werden feldweise zusammengeführt und synchronisierte Dateipfade normalisiert.
+- Aufgaben- und E-Mail-Suche bleiben bei gesperrtem Meeting-Speicher verfügbar; nach dem Entsperren wird der Speicher erneut geöffnet.
+- Fortschritt der KI-Priorisierung und Fälligkeitsbewertung wurden verbessert; auch Editor und Querformatlayout wurden überarbeitet.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 

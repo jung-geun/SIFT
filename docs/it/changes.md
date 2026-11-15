@@ -10,6 +10,17 @@ description: Nuove funzioni, miglioramenti e correzioni di ogni versione di SIFT
 
 # Novità
 
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### Attività, iCloud, riunioni e IA
+
+- Il numero di attività in corso è visibile e i promemoria vengono riprogrammati solo quando cambiano dati pertinenti.
+- La conferma per archiviare tutti i dati idonei su iCloud appare in un foglio scorrevole, con meno dettagli di errore superflui.
+- Le modifiche iCloud simultanee vengono unite campo per campo e i percorsi dei file sincronizzati vengono normalizzati.
+- La ricerca di attività ed email resta disponibile mentre l'archivio riunioni è bloccato; si riapre dopo lo sblocco.
+- Sono stati migliorati il progresso della priorità IA e la valutazione delle scadenze, oltre agli editor e al layout orizzontale.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 

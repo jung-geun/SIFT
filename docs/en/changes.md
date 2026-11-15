@@ -10,6 +10,17 @@ description: New features, improvements, and fixes in each version of SIFT.
 
 # What's new
 
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### To-do list, iCloud, meetings, and AI
+
+- Active task counts are visible, and reminders are rescheduled only when relevant task data changes.
+- Full iCloud-storage consent appears in a scrollable sheet, with fewer unnecessary error details.
+- Concurrent iCloud edits merge field by field, and synced file paths are normalized.
+- Task and mail search remain available while the meeting store is locked; the store reopens after unlock.
+- AI prioritization now shows progress and clearer due-date scoring; editors and landscape layout are refined.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 
