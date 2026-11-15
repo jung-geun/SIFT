@@ -583,7 +583,6 @@ struct TodoListView: View {
                 .overlay {
                     if let globalSearchAppContainer,
                        let globalSearchEmailContainer,
-                       let globalSearchMeetingContainer,
                        !globalSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         GlobalSearchResultsView(
                             appContainer: globalSearchAppContainer,

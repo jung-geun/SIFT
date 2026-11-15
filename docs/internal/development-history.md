@@ -29,6 +29,7 @@ description: 공개 릴리스와 구분하여 보존하는 개발·검증 기록
 - 잠금 여부와 저장소 열기 실패를 주입하는 회귀 검사가 잠긴 시작, 실패 상태 유지, 재시도 성공, 세대 증가, 사전 준비, 재개방 후 행 보존을 검증합니다. `AppDataContainerMigrationTests`와 `FullCloudSyncTests` 79개, 관련 UI 테스트 2개가 통과했습니다. 전체 1,818개 테스트 계획은 Xcode MCP 300초 제한을 넘겨 결과가 없었습니다. 실물 기기의 잠금·해제 알림은 검증하지 않았습니다.
 - 영구 저장소가 열리지 않는 동안 변경 사항이 저장되지 않는다는 점만 안내합니다. 기존 데이터의 보존 여부는 추정하지 않습니다.
 - 최종 변경 뒤 iPhone 시뮬레이터의 `ICloudStorageUITests/testExpandedStorageRequiresConfirmationAndCancellationPreservesLocalMode()`와 `TodoSwipeActionsUITests/testActiveFilterDisplaysOpenTaskCount()`도 통과했습니다(2/2).
+- 회의 저장소가 없을 때 전역 검색은 회의 문서를 생략하고 할 일·메일 문서를 계속 검색·열 수 있습니다. `GlobalSearchCorpusTests` 5개와 메일 검색 UI 경로가 통과했습니다. `GlobalSearchUITests/testSearchFindsCreatedTodoAndPreservesQueryAfterDetail()`는 검색 전 할 일 생성 확인 단계에서 실패해 검색 동작까지 도달하지 못했습니다.
 
 
 
