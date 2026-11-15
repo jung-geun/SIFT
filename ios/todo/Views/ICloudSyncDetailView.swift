@@ -29,19 +29,10 @@ struct ICloudSyncDetailView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error = sync.errorMessage {
-                    Text(error).font(.footnote).foregroundStyle(.orange)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
                         .accessibilityIdentifier("settings.sync.full.error")
-                    ForEach(failedChannels, id: \.self) { channel in
-                        if let failure = sync.failureState.failures[channel] {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(failurePhase(channel)).font(.footnote.weight(.medium))
-                                Text(verbatim: "\(failure.domain) · \(failure.code)")
-                                    .font(.caption.monospaced()).textSelection(.enabled)
-                            }
-                            .foregroundStyle(.orange)
-                            .accessibilityIdentifier("settings.sync.full.failure.\(failureKey(channel))")
-                        }
-                    }
                 }
             } footer: {
                 if SettingsStore.supportsICloud {
@@ -98,46 +89,16 @@ struct ICloudSyncDetailView: View {
         .appFormStyle()
         .navigationTitle("iCloud 동기화")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(copy("settings.sync.full.confirm.title", "Store all eligible app data in iCloud?", "앱 데이터 전체를 iCloud에 저장할까요?"), isPresented: $confirmFullScope, titleVisibility: .visible) {
-            Button(copy("settings.sync.full.confirm.action", "Enable full storage", "전체 저장 켜기")) { changePolicy(true) }
-                .accessibilityIdentifier("settings.sync.full.confirm")
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text(copy("settings.sync.full.confirm.storageMessage", "This stores email bodies, recordings and transcripts, routines, vocabulary and settings under your Apple account. Account connections use iCloud Keychain; protected connections require a separate action and device authentication. Health data, OS grants and model downloads are excluded. This does not authorize ChatGPT sharing.", "같은 Apple 계정에 메일 본문·회의 녹음/전사·루틴·학습 사전·설정을 저장합니다. 계정 연결 정보는 iCloud 키체인을 사용하며, 보호된 연결 정보는 별도 작업과 기기 인증이 필요합니다. 건강정보·OS 권한·모델 다운로드는 제외하며 ChatGPT 전송 동의와 별개입니다."))
+        .sheet(isPresented: $confirmFullScope) {
+            FullCloudSyncConsentSheet(
+                title: copy("settings.sync.full.confirm.title", "Store all eligible app data in iCloud?", "앱 데이터 전체를 iCloud에 저장할까요?"),
+                message: copy("settings.sync.full.confirm.storageMessage", "This stores email bodies, recordings and transcripts, routines, vocabulary and settings under your Apple account. Account connections use iCloud Keychain; protected connections require a separate action and device authentication. Health data, OS grants and model downloads are excluded. This does not authorize ChatGPT sharing.", "같은 Apple 계정에 메일 본문·회의 녹음/전사·루틴·학습 사전·설정을 저장합니다. 계정 연결 정보는 iCloud 키체인을 사용하며, 보호된 연결 정보는 별도 작업과 기기 인증이 필요합니다. 건강정보·OS 권한·모델 다운로드는 제외하며 ChatGPT 전송 동의와 별개입니다."),
+                confirmTitle: copy("settings.sync.full.confirm.action", "Enable full storage", "전체 저장 켜기"),
+                onConfirm: { changePolicy(true) }
+            )
         }
     }
 
-    private var failedChannels: [FullCloudSyncFailureState.Channel] {
-        sync.failureState.failures.keys.sorted { failureKey($0) < failureKey($1) }
-    }
-
-    private func failureKey(_ channel: FullCloudSyncFailureState.Channel) -> String {
-        switch channel {
-        case .preparation: return "0.prepare"
-        case .reconciliation: return "1.reconcile"
-        case .transport(let store, let event): return "2.\(store.rawValue).\(event.rawValue)"
-        }
-    }
-
-    private func failurePhase(_ channel: FullCloudSyncFailureState.Channel) -> String {
-        switch channel {
-        case .preparation:
-            return copy("settings.sync.full.phase.prepare", "iCloud account and store preparation", "iCloud 계정·저장소 준비")
-        case .reconciliation:
-            return copy("settings.sync.full.phase.reconcile", "App-data validation and restore", "앱 데이터 검증·복원")
-        case .transport(let store, let event):
-            let source = store == .appData
-                ? copy("settings.sync.full.phase.appData", "App data", "앱 데이터")
-                : copy("settings.sync.full.phase.legacy", "Earlier app data", "이전 앱 데이터")
-            let operation: String
-            switch event {
-            case .setup: operation = copy("settings.sync.full.phase.setup", "iCloud setup", "iCloud 초기화")
-            case .import: operation = copy("settings.sync.full.phase.import", "iCloud download", "iCloud 내려받기")
-            case .export: operation = copy("settings.sync.full.phase.export", "iCloud upload", "iCloud 올리기")
-            }
-            return source + " · " + operation
-        }
-    }
 
     private func changePolicy(_ enabled: Bool) {
         if !enabled { iCloudSyncEnabled = false }
@@ -152,6 +113,45 @@ struct ICloudSyncDetailView: View {
     private func copy(_ key: String, _ english: String, _ korean: String) -> String {
         AppLanguage.localized(key, defaultValue: AppLanguage.current == .korean ? korean : english,
             language: .current, comment: "Full iCloud storage scope, consent and real transport status.")
+    }
+}
+
+private struct FullCloudSyncConsentSheet: View {
+    let title: String
+    let message: String
+    let confirmTitle: String
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(message)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 12) {
+                    Button(confirmTitle) {
+                        dismiss()
+                        onConfirm()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("settings.sync.full.confirm")
+
+                    Button("취소", role: .cancel) { dismiss() }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("settings.sync.full.cancel")
+                }
+                .padding()
+                .background(.bar)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 

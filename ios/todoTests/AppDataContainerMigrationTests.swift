@@ -293,6 +293,85 @@ struct AppDataContainerMigrationTests {
         }
     }
 
+    @Test("Locked meeting storage reopens, retries failures, and preserves saved records")
+    func meetingStoreRetriesAfterProtectedDataUnlock() throws {
+        try withStores { urls in
+            let primaryURL = urls.directory.appendingPathComponent("primary.store")
+            let primaryConfiguration = ModelConfiguration(
+                schema: AppDataContainer.appSchema,
+                url: primaryURL,
+                cloudKitDatabase: .none
+            )
+            let primary = try ModelContainer(
+                for: AppDataContainer.appSchema,
+                configurations: [primaryConfiguration]
+            )
+            let meetingDirectory = urls.directory.appendingPathComponent("Meetings", isDirectory: true)
+            let storeURL = meetingDirectory.appendingPathComponent("meeting_local.store")
+            var protectedDataAvailable = false
+            var failMeetingOpen = false
+            var openAttempts = 0
+            enum OpenFailure: Error { case transient }
+
+            do {
+                let appData = AppDataContainer(
+                    primaryContainer: primary,
+                    meetingDirectory: meetingDirectory,
+                    protectedDataAvailability: { protectedDataAvailable },
+                    persistentMeetingContainerFactory: { url, available in
+                        openAttempts += 1
+                        if failMeetingOpen { throw OpenFailure.transient }
+                        return try AppDataContainer.makePersistentMeetingContainer(
+                            at: url,
+                            protectedDataAvailable: available
+                        )
+                    },
+                    registerAsShared: false,
+                    observeProtectedDataChanges: false
+                )
+                #expect(appData.isPrimaryStoreAvailable)
+                #expect(!appData.hasPersistentMeetingStore)
+                #expect(!appData.isMeetingStoreAvailable)
+                #expect(appData.meetingStoreGeneration == 0)
+                #expect(appData.vocabularyDependencies.map { _ in true } == nil)
+                #expect(openAttempts == 0)
+                #expect(!FileManager.default.fileExists(atPath: storeURL.path))
+
+                protectedDataAvailable = true
+                failMeetingOpen = true
+                appData.handleProtectedDataAvailable()
+                #expect(openAttempts == 1)
+                #expect(!appData.hasPersistentMeetingStore)
+                #expect(appData.meetingStoreGeneration == 0)
+                #expect(appData.vocabularyDependencies.map { _ in true } == nil)
+
+                failMeetingOpen = false
+                appData.retryMeetingStore()
+                #expect(openAttempts == 2)
+                #expect(appData.isPrimaryStoreAvailable)
+                #expect(appData.hasPersistentMeetingStore)
+                #expect(appData.isMeetingStoreAvailable)
+                #expect(appData.meetingStoreGeneration == 1)
+                let hasVocabularyDependencies = appData.vocabularyDependencies.map { _ in true } == true
+                #expect(hasVocabularyDependencies)
+
+                appData.meetingContainer.mainContext.insert(MeetingRecord(meetingID: "persistent-meeting"))
+                try appData.meetingContainer.mainContext.save()
+            }
+
+            let reopened = AppDataContainer(
+                primaryContainer: primary,
+                meetingDirectory: meetingDirectory,
+                protectedDataAvailability: { true },
+                registerAsShared: false,
+                observeProtectedDataChanges: false
+            )
+            #expect(reopened.hasPersistentMeetingStore)
+            #expect(reopened.meetingStoreGeneration == 1)
+            #expect(try reopened.meetingContainer.mainContext.fetchCount(FetchDescriptor<MeetingRecord>()) == 1)
+        }
+    }
+
     @Test("QA import uses app schema in memory without creating its disk URL")
     func inMemoryImportDoesNotTouchDisk() throws {
         try withStores { urls in

@@ -211,6 +211,14 @@ struct FullCloudSyncFailureState {
 
     private(set) var failures = [Channel: Failure]()
 
+    var blocksPeriodicRetry: Bool {
+        failures.values.contains {
+            $0.domain == FullCloudSyncError.errorDomain
+                && $0.code == FullCloudSyncError.persistentStoreUnavailable.errorCode
+        }
+    }
+
+
     mutating func record(_ error: any Error, channel: Channel) {
         guard !(error is CancellationError) else { return }
         failures[channel] = Failure(error)
@@ -721,7 +729,9 @@ final class FullCloudSyncService: ObservableObject {
     private func reviewContexts() throws -> (app: ModelContext, email: ModelContext, meeting: ModelContext) {
         if let conflictContexts { return conflictContexts }
         guard UserCloudSyncPolicy.isEnabled, let data = AppDataContainer.shared,
-              data.isPersistentStoreAvailable else { throw CloudSyncConflictError.syncUnavailable }
+              data.isPrimaryStoreAvailable,
+              data.isEmailStoreAvailable,
+              data.hasPersistentMeetingStore else { throw CloudSyncConflictError.syncUnavailable }
         let contexts = (app: ModelContext(data.container), email: ModelContext(data.emailContainer),
                         meeting: ModelContext(data.meetingContainer))
         for context in [contexts.app, contexts.email, contexts.meeting] { context.autosaveEnabled = false }
@@ -895,6 +905,8 @@ final class FullCloudSyncService: ObservableObject {
         guard !Self.usesSyntheticEnvironment else { throw CancellationError() }
         var synchronizationStarted = false
         do {
+            try requirePersistentStores()
+
             // Bind this explicit choice to the account visible now. If identity
             // cannot be established, do not enable an unbound future upload.
             let (_, account) = try await resolveAccount()
@@ -1151,6 +1163,7 @@ final class FullCloudSyncService: ObservableObject {
     }
 
     func shouldRunPeriodicSynchronization(now: Date = Date()) -> Bool {
+        guard !failureState.blocksPeriodicRetry else { return false }
         guard let baseline = lastCleanReconcile else { return true }
         let elapsed = now.timeIntervalSince(baseline.completedAt)
         guard elapsed >= 0, elapsed < Self.safetyFullPassInterval,
@@ -1213,6 +1226,8 @@ final class FullCloudSyncService: ObservableObject {
             }
         }
         do {
+            try requirePersistentStores()
+
             try await KeychainStore.withoutAuthenticationUI {
                 try await prepareCloudStore()
                 guard generation == accountGeneration, UserCloudSyncPolicy.isEnabled,
@@ -1242,6 +1257,16 @@ final class FullCloudSyncService: ObservableObject {
             throw error
         }
     }
+
+    private func requirePersistentStores() throws {
+        guard let data = AppDataContainer.shared,
+              data.isPrimaryStoreAvailable,
+              !data.emailContainer.configurations.contains(where: \.isStoredInMemoryOnly),
+              data.hasPersistentMeetingStore else {
+            throw FullCloudSyncError.persistentStoreUnavailable
+        }
+    }
+
 
     func authorizeAccountConnectionSync() {
         guard UserCloudSyncPolicy.isEnabled, UIApplication.shared.applicationState == .active else { return }
@@ -1319,9 +1344,9 @@ final class FullCloudSyncService: ObservableObject {
 
     private func reconcileContent() async throws -> Bool {
         guard UserCloudSyncPolicy.isEnabled, let engine, let data = AppDataContainer.shared,
-              data.isPersistentStoreAvailable,
+              data.isPrimaryStoreAvailable,
               !data.emailContainer.configurations.contains(where: \.isStoredInMemoryOnly),
-              !data.meetingContainer.configurations.contains(where: \.isStoredInMemoryOnly) else {
+              data.hasPersistentMeetingStore else {
             throw FullCloudSyncError.persistentStoreUnavailable
         }
         isRecordingDeferred = MeetingCaptureCoordinator.hasActiveCaptureForCloudSync
@@ -1812,10 +1837,14 @@ final class FullCloudSyncService: ObservableObject {
     }
 
     private func clearResolvedError() {
-        if failureState.failures.values.contains(where: { !$0.isIdentityConflict }) {
+        if failureState.blocksPeriodicRetry {
+            errorMessage = AppLanguage.localized("settings.sync.full.storeUnavailable",
+                defaultValue: "앱 로컬 저장소를 사용할 수 없어 iCloud 동기화를 일시 중지했습니다. 저장소가 열릴 수 있게 된 뒤 다시 시도하세요.",
+                language: .current, comment: "Persistent local storage is unavailable for full iCloud sync.")
+        } else if failureState.failures.values.contains(where: { !$0.isIdentityConflict }) {
             errorMessage = AppLanguage.localized("settings.sync.full.error",
-                defaultValue: "전체 iCloud 동기화를 완료하지 못했습니다. 데이터는 기기에 보존됩니다. iCloud 로그인·저장공간·키체인 상태를 확인한 후 다시 시도하세요.",
-                language: .current, comment: "Full sync failure without private content or credentials.")
+                defaultValue: "iCloud 동기화를 완료하지 못했습니다. 데이터는 이 기기에 보존됩니다.",
+                language: .current, comment: "Short sync failure summary without low-level transport diagnostics.")
         } else {
             errorMessage = cachedModelConflicts.isEmpty && conflicts.isEmpty && failureState.failures.isEmpty ? nil : modelConflictMessage
         }

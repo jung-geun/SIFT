@@ -218,6 +218,16 @@ final class TodoSwipeActionsUITests: SIFTUITestCase {
         }
     }
 
+    func testActiveFilterDisplaysOpenTaskCount() {
+        launchList()
+        _ = addTodo("진행중 개수 1")
+        _ = addTodo("진행중 개수 2")
+
+        let chip = app.buttons["todo.filter.active"]
+        require(chip, message: "진행중 필터가 없습니다.")
+        XCTAssertTrue(chip.label.contains("2"), "진행중 필터에 활성 할 일 개수가 없습니다: \(chip.label)")
+    }
+
     func testReviewRowPartialLeadingSwipePromotesAfterButtonTap() throws {
         let title = "대기열 부분 승격 확인"
         let row = try createReviewRow(title)

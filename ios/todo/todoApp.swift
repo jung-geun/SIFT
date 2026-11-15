@@ -313,8 +313,7 @@ struct todoApp: App {
     @State private var showSettings = false
     @State private var replayTutorialAfterSettingsDismiss = false
     #endif
-    private let vocabularyDependencies: UserVocabularyDependencies
-    private let vocabularyEnrichmentQueue: VocabularyEnrichmentQueue
+
     private var uiTestShowsAllTabs: Bool {
         ProcessInfo.processInfo.arguments.contains("-pieroot.todo.uiTestShowAllTabs")
     }
@@ -458,21 +457,18 @@ struct todoApp: App {
         let container = AppDataContainer()
         _appData = StateObject(wrappedValue: container)
         #if DEBUG
-        MailUITestFixture.seedIfNeeded(into: container.emailContainer)
-        MeetingSourceTrackSmokeFixture.seedIfNeeded(into: container.meetingContainer)
-        MacPresentationQA.seed(into: container.container)
+        if container.isEmailStoreAvailable {
+            MailUITestFixture.seedIfNeeded(into: container.emailContainer)
+        }
+        if container.isMeetingStoreAvailable {
+            MeetingSourceTrackSmokeFixture.seedIfNeeded(into: container.meetingContainer)
+        }
+        if container.isPrimaryStoreAvailable {
+            MacPresentationQA.seed(into: container.container)
+        }
         #endif
-        let service = UserVocabularyService(modelContainer: container.meetingContainer)
-        FullCloudSyncService.shared.configure(vocabulary: service)
-        let queue = VocabularyEnrichmentQueue(service: service)
-        vocabularyEnrichmentQueue = queue
-        vocabularyDependencies = UserVocabularyDependencies(
-            service: service,
-            observer: .live(service: service, enqueue: { request in
-                await queue.enqueue(request)
-            })
-        )
     }
+
 
     @ViewBuilder
     private var todoTab: some View {
@@ -482,7 +478,7 @@ struct todoApp: App {
         TodoListView(
             globalSearchAppContainer: appData.container,
             globalSearchEmailContainer: appData.emailContainer,
-            globalSearchMeetingContainer: appData.meetingContainer,
+            globalSearchMeetingContainer: appData.isMeetingStoreAvailable ? appData.meetingContainer : nil,
             globalSearchMailAccess: searchMailAccess
         )
         .tabItem { Label("할 일", systemImage: "checklist") }
@@ -493,7 +489,7 @@ struct todoApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if appData.isPersistentStoreAvailable {
+            if appData.isPrimaryStoreAvailable {
             if !hasOnboarded && !hasReviewedPermissions {
                 FirstLaunchPermissionsView {
                     hasReviewedPermissions = true
@@ -535,10 +531,27 @@ struct todoApp: App {
                         .tag(AppTabID.mail.rawValue)
                 }
 
-                MeetingView()
-                    .modelContainer(appData.meetingContainer)
+                if appData.isMeetingStoreAvailable {
+                    MeetingView()
+                        .modelContainer(appData.meetingContainer)
+                        .tabItem { Label("회의", systemImage: "person.2.wave.2") }
+                        .tag(AppTabID.meeting.rawValue)
+                } else {
+                    ContentUnavailableView {
+                        Label(
+                            AppLanguage.localized("app.storage.unavailable", defaultValue: "Storage unavailable", language: appLanguage, comment: "Startup persistent storage failure title."),
+                            systemImage: "externaldrive.badge.exclamationmark"
+                        )
+                    } description: {
+                        Text(AppLanguage.localized("app.storage.retryGuidance", defaultValue: "앱 저장소를 열 수 없습니다. 기기 잠금을 해제하거나 저장 공간을 확인한 뒤 다시 시도하세요. 저장소가 열릴 때까지 변경 사항은 저장되지 않습니다.", language: appLanguage, comment: "Instructions while persistent app storage is unavailable; do not claim existing data is preserved."))
+                    } actions: {
+                        Button(AppLanguage.localized("action.retry", defaultValue: "Try again", language: appLanguage)) {
+                            appData.retryMeetingStore()
+                        }
+                    }
                     .tabItem { Label("회의", systemImage: "person.2.wave.2") }
                     .tag(AppTabID.meeting.rawValue)
+                }
             }
             .disableTabBarMinimization()
             .modifier(MeetingRecordingActivityOverlay {
@@ -579,7 +592,7 @@ struct todoApp: App {
             .environmentObject(syncMonitor)
             .environmentObject(appUpdate)
             .environment(\.appTutorialState, tutorial)
-            .environment(\.userVocabulary, vocabularyDependencies)
+            .environment(\.userVocabulary, appData.vocabularyDependencies)
             .task(id: scenePhase) {
                 guard scenePhase == .active else {
                     HealthRoutineStore.shared.cancelRefresh()
@@ -590,7 +603,9 @@ struct todoApp: App {
             }
             .onAppear {
                 #if targetEnvironment(macCatalyst)
-                MeetingDetectionCoordinator.shared.startIfEnabled()
+                if appData.isMeetingStoreAvailable {
+                    MeetingDetectionCoordinator.shared.startIfEnabled()
+                }
                 #endif
                 OpenAIConnection.shared.refreshCredentials()
                 FullCloudSyncService.shared.enterForeground()
@@ -653,6 +668,13 @@ struct todoApp: App {
                 todoApp.deduplicatePersonas(context: appData.container.mainContext)
                 todoApp.deduplicateCalendarTodos(context: appData.container.mainContext)
                 QuickSortService.shared.start(context: appData.container.mainContext)
+            }
+            .onChange(of: appData.meetingStoreGeneration) { _, _ in
+                #if targetEnvironment(macCatalyst)
+                if appData.isMeetingStoreAvailable {
+                    MeetingDetectionCoordinator.shared.startIfEnabled()
+                }
+                #endif
             }
             .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)
                 .debounce(for: .milliseconds(150), scheduler: RunLoop.main)) { _ in
@@ -834,7 +856,7 @@ struct todoApp: App {
                         systemImage: "externaldrive.badge.exclamationmark"
                     )
                 } description: {
-                    Text(AppLanguage.localized("app.storage.preserved", defaultValue: "Your original data has been preserved. Unlock the device and try again. No changes will be saved until storage is available.", language: appLanguage, comment: "Startup failure message; original user data is unchanged."))
+                    Text(AppLanguage.localized("app.storage.retryGuidance", defaultValue: "앱 저장소를 열 수 없습니다. 기기 잠금을 해제하거나 저장 공간을 확인한 뒤 다시 시도하세요. 저장소가 열릴 때까지 변경 사항은 저장되지 않습니다.", language: appLanguage, comment: "Instructions while persistent app storage is unavailable; do not claim existing data is preserved."))
                 } actions: {
                     Button(AppLanguage.localized("action.retry", defaultValue: "Try again", language: appLanguage)) {
                         appData.rebuild()
@@ -858,7 +880,7 @@ struct todoApp: App {
                 .environmentObject(syncMonitor)
                 .environmentObject(appUpdate)
                 .environment(\.appTutorialState, tutorial)
-                .environment(\.userVocabulary, vocabularyDependencies)
+                .environment(\.userVocabulary, appData.vocabularyDependencies)
         } defaultValue: {
             .settings
         }

@@ -327,6 +327,33 @@ private enum TodoUndoAction {
     case delete(snapshot: TodoUndoSnapshot)
     case restore(snapshot: TodoUndoSnapshot)
 }
+private struct TodoNotificationSignature: Equatable {
+    private struct Entry: Equatable {
+        let id: UUID
+        let title: String
+        let dueDate: Date
+        let reminderOffsets: [Double]
+        let effectivePriority: Double
+        let updatedAt: Date
+    }
+
+    private let entries: [Entry]
+
+    init(todos: [Todo], now: Date) {
+        entries = todos.compactMap { todo in
+            guard !todo.isCompleted, let dueDate = todo.dueDate, dueDate > now else { return nil }
+            return Entry(
+                id: todo.id,
+                title: todo.title,
+                dueDate: dueDate,
+                reminderOffsets: todo.reminderOffsets.sorted(),
+                effectivePriority: todo.effectivePriority,
+                updatedAt: todo.updatedAt
+            )
+        }
+    }
+}
+
 
 // The iPhone home list is deadline-led; AI scores never hide or outrank an overdue task.
 enum TodoListOrdering {
@@ -346,6 +373,12 @@ enum TodoListOrdering {
                 return lhs.id.uuidString < rhs.id.uuidString
             }
     }
+    static func activeCount(from todos: [Todo]) -> Int {
+        todos.reduce(into: 0) { count, todo in
+            if !todo.isCompleted && todo.triage == .todo { count += 1 }
+        }
+    }
+
 }
 
 // MARK: - Main List View
@@ -398,7 +431,7 @@ struct TodoListView: View {
     @State private var prioritizingProgressValue: Double? = nil
     @State private var showAFMError = false
     @State private var saveError: String?
-    @State private var lastNotificationSignature = ""
+    @State private var lastNotificationSignature: TodoNotificationSignature?
 
     @State private var globalSearchText = ""
 #if DEBUG
@@ -438,23 +471,8 @@ struct TodoListView: View {
             + memoryAnalyses.count
     }
 
-    private var notificationSignature: String {
-        let futureTodos = todos
-            .filter { !$0.isCompleted && ($0.dueDate ?? .distantPast) > Date() }
-            .sorted { $0.id.uuidString < $1.id.uuidString }
-
-        return futureTodos.map { todo in
-            let dueDate = todo.dueDate?.timeIntervalSince1970 ?? 0
-            let offsets = todo.reminderOffsets.sorted().map { String($0) }.joined(separator: ",")
-            return [
-                todo.id.uuidString,
-                todo.title,
-                String(dueDate),
-                offsets,
-                String(todo.effectivePriority),
-                String(todo.updatedAt.timeIntervalSince1970)
-            ].joined(separator: "|")
-        }.joined(separator: "\n")
+    private var notificationSignature: TodoNotificationSignature {
+        TodoNotificationSignature(todos: todos, now: Date())
     }
 
     private func rescheduleNotificationsIfNeeded(force: Bool = false) async {
@@ -536,6 +554,9 @@ struct TodoListView: View {
 
     var overdueCount: Int { todos.filter { $0.isOverdue && $0.triage == .todo }.count }
     var reviewCount: Int  { todos.filter { !$0.isCompleted && $0.triage == .review }.count }
+
+    var activeCount: Int { TodoListOrdering.activeCount(from: todos) }
+
 
     // MARK: - Body
 
@@ -858,20 +879,22 @@ struct TodoListView: View {
 
     private func filterChip(_ f: TodoFilter) -> some View {
         let isSelected = filter == f
+        let badgeCount = switch f {
+        case .active: activeCount
+        case .overdue: overdueCount
+        case .review: reviewCount
+        default: 0
+        }
         return Button {
             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { filter = f }
         } label: {
             HStack(spacing: 6) {
                 Text(f.localizedTitle)
-                if f == .overdue && overdueCount > 0 {
-                    Text("\(overdueCount)")
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .accessibilityIdentifier("todo.filter.count.\(f.rawValue)")
                         .monospacedDigit()
-                        .foregroundStyle(AppTheme.destructive)
-                }
-                if f == .review && reviewCount > 0 {
-                    Text("\(reviewCount)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(f == .overdue ? AppTheme.destructive : .secondary)
                 }
             }
             .font(.subheadline.weight(isSelected ? .semibold : .regular))
@@ -893,15 +916,16 @@ struct TodoListView: View {
     }
 
     private var todoRows: some View {
-        List {
-            if filteredTodos.isEmpty {
+        let visibleTodos = filteredTodos
+        return List {
+            if visibleTodos.isEmpty {
                 Section {
                     emptyState
                         .frame(maxWidth: .infinity, minHeight: 280)
                         .listRowBackground(Color.clear)
                 }
             } else {
-                ForEach(filteredTodos) { todo in
+                ForEach(visibleTodos) { todo in
                     TodoRowView(
                         todo: todo,
                         onToggleComplete: { toggleComplete(todo) },
@@ -918,7 +942,6 @@ struct TodoListView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         deleteButton(todo)
                     }
-                    .todoBlankAreaExcluded()
                 }
             }
         }
@@ -975,7 +998,6 @@ struct TodoListView: View {
                 .buttonBorderShape(.roundedRectangle(radius: AppTheme.controlRadius))
                 .padding(.top, 8)
                 .disabled(!canOpenAddTodoDuringTutorial)
-                .todoBlankAreaExcluded()
             }
         }
         .frame(maxWidth: 420)

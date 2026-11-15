@@ -788,6 +788,22 @@ struct FullCloudSyncTests {
         #expect(state.failures.isEmpty)
     }
 
+    @Test("An unavailable persistent store pauses periodic retries until reconciliation succeeds")
+    func unavailablePersistentStoreBlocksPeriodicRetries() {
+        var state = FullCloudSyncFailureState()
+        state.record(FullCloudSyncError.persistentStoreUnavailable, channel: .reconciliation)
+        #expect(state.blocksPeriodicRetry)
+        state.reconciledContent(completed: false)
+        #expect(state.blocksPeriodicRetry)
+        state.reconciledContent(completed: true)
+        #expect(!state.blocksPeriodicRetry)
+
+        state.record(FullCloudSyncError.persistentStoreUnavailable, channel: .preparation)
+        #expect(state.blocksPeriodicRetry)
+        state.prepared()
+        #expect(!state.blocksPeriodicRetry)
+    }
+
     @Test("A successful app-data export cannot resolve an independent import or reconciliation failure")
     func exportRetainsIndependentFailures() {
         var state = FullCloudSyncFailureState()

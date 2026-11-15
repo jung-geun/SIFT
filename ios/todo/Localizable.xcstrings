@@ -5198,58 +5198,6 @@
         }
       }
     },
-    "Your original data has been preserved. Unlock the device and try again. No changes will be saved until storage is available." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Deine ursprünglichen Daten bleiben erhalten. Entsperre das Gerät und versuche es erneut. Änderungen werden erst gespeichert, wenn der Speicher verfügbar ist."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your original data has been preserved. Unlock the device and try again. No changes will be saved until storage is available."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tus datos originales se han conservado. Desbloquea el dispositivo y vuelve a intentarlo. No se guardará ningún cambio hasta que el almacenamiento esté disponible."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vos données d’origine ont été préservées. Déverrouillez l’appareil et réessayez. Aucune modification ne sera enregistrée tant que le stockage ne sera pas disponible."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "I dati originali sono stati conservati. Sblocca il dispositivo e riprova. Nessuna modifica verrà salvata finché lo spazio di archiviazione non sarà disponibile."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "元のデータは保持されています。デバイスのロックを解除してから、もう一度お試しください。ストレージが利用可能になるまで、変更は保存されません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "원본 데이터는 보존되어 있습니다. 기기 잠금을 해제하고 다시 시도하세요. 저장소를 열기 전에는 데이터를 변경하지 않습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "您的原始数据已保留。请解锁设备后重试。存储恢复可用前，不会保存任何更改。"
-          }
-        }
-      }
-    },
     "action.cancel" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -6703,56 +6651,56 @@
         }
       }
     },
-    "app.storage.preserved" : {
-      "comment" : "Startup failure message; original user data is unchanged.",
+    "app.storage.retryGuidance" : {
+      "comment" : "Instructions while persistent app storage is unavailable; do not claim existing data is preserved.",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine ursprünglichen Daten bleiben erhalten. Entsperre das Gerät und versuche es erneut. Änderungen werden erst gespeichert, wenn der Speicher verfügbar ist."
+            "value" : "Der App-Speicher ist nicht verfügbar. Entsperre das Gerät oder prüfe den freien Speicherplatz und versuche es erneut. Änderungen werden erst gespeichert, wenn sich der Speicher öffnen lässt."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your original data has been preserved. Unlock the device and try again. No changes will be saved until storage is available."
+            "value" : "App storage is unavailable. Unlock the device or check available storage, then try again. Changes will not be saved until storage can be opened."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tus datos originales se han conservado. Desbloquea el dispositivo y vuelve a intentarlo. No se guardará ningún cambio hasta que el almacenamiento esté disponible."
+            "value" : "El almacenamiento de la app no está disponible. Desbloquea el dispositivo o revisa el espacio disponible y vuelve a intentarlo. No se guardarán cambios hasta que se pueda abrir el almacenamiento."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vos données d’origine ont été préservées. Déverrouillez l’appareil et réessayez. Aucune modification ne sera enregistrée tant que le stockage ne sera pas disponible."
+            "value" : "Le stockage de l’app est indisponible. Déverrouillez l’appareil ou vérifiez l’espace disponible, puis réessayez. Les modifications ne seront pas enregistrées tant que le stockage ne pourra pas être ouvert."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I dati originali sono stati conservati. Sblocca il dispositivo e riprova. Nessuna modifica verrà salvata finché lo spazio di archiviazione non sarà disponibile."
+            "value" : "Lo spazio di archiviazione dell’app non è disponibile. Sblocca il dispositivo o controlla lo spazio disponibile, quindi riprova. Le modifiche non verranno salvate finché non sarà possibile aprire l’archivio."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元のデータは保持されています。デバイスのロックを解除してから、もう一度お試しください。ストレージが利用可能になるまで、変更は保存されません。"
+            "value" : "アプリのストレージを利用できません。デバイスのロックを解除するか、空き容量を確認してから再試行してください。ストレージを開けるようになるまで、変更は保存されません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "원본 데이터는 보존되어 있습니다. 기기 잠금을 해제하고 다시 시도하세요. 저장소를 열기 전에는 데이터를 변경하지 않습니다."
+            "value" : "앱 저장소를 열 수 없습니다. 기기 잠금을 해제하거나 저장 공간을 확인한 뒤 다시 시도하세요. 저장소가 열릴 때까지 변경 사항은 저장되지 않습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "您的原始数据已保留。请解锁设备后重试。存储恢复可用前，不会保存任何更改。"
+            "value" : "应用存储不可用。请解锁设备或检查可用存储空间，然后重试。存储恢复可用前，不会保存更改。"
           }
         }
       }
@@ -96782,59 +96730,114 @@
       }
     },
     "settings.sync.full.error" : {
-      "comment" : "Full iCloud storage scope, consent and real transport status.",
+      "comment" : "Short user-facing iCloud sync failure summary; diagnostic codes stay internal.",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die iCloud-Synchronisierung ist noch nicht vollständig abgeschlossen. Deine Daten bleiben erhalten. Prüfe die unten angezeigte Phase und den Fehlercode, bevor du es erneut versuchst."
+            "value" : "Die iCloud-Synchronisierung wurde nicht abgeschlossen. Deine Daten bleiben auf diesem Gerät erhalten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Some iCloud data has not finished synchronizing. Your data is retained. Check the failed phase and error code below before trying again."
+            "value" : "iCloud sync did not finish. Your data remains on this device."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Algunos datos de iCloud aún no se han sincronizado. Tus datos se conservan. Revisa la fase y el código de error indicados abajo antes de volver a intentarlo."
+            "value" : "La sincronización de iCloud no se completó. Tus datos se conservan en este dispositivo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Certaines données iCloud ne sont pas encore synchronisées. Vos données sont conservées. Vérifiez l’étape et le code d’erreur ci-dessous avant de réessayer."
+            "value" : "La synchronisation iCloud n’est pas terminée. Vos données restent sur cet appareil."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alcuni dati iCloud non hanno terminato la sincronizzazione. I dati vengono conservati. Controlla la fase e il codice di errore qui sotto prima di riprovare."
+            "value" : "La sincronizzazione iCloud non è stata completata. I tuoi dati restano su questo dispositivo."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "一部のiCloudデータの同期が完了していません。データは保持されています。再試行する前に、以下の失敗した処理とエラーコードを確認してください。"
+            "value" : "iCloudの同期は完了していません。データはこのデバイスに保持されています。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "일부 iCloud 데이터의 동기화가 끝나지 않았습니다. 데이터는 보존됩니다. 아래 실패 단계와 오류 코드를 확인한 후 다시 시도하세요."
+            "value" : "iCloud 동기화가 완료되지 않았습니다. 데이터는 이 기기에 보존됩니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "部分 iCloud 数据尚未完成同步。数据已保留。请先检查下方失败的阶段和错误代码，再重试。"
+            "value" : "iCloud 同步尚未完成。数据仍保留在此设备上。"
           }
         }
       }
     },
+    "settings.sync.full.storeUnavailable" : {
+      "comment" : "Persistent local storage is unavailable for full iCloud sync.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud-Synchronisierung ist pausiert, weil der lokale App-Speicher nicht verfügbar ist. Versuche es erneut, sobald der Speicher geöffnet werden kann."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud sync is paused because local app storage is unavailable. Try again when storage can be opened."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La sincronización de iCloud está pausada porque el almacenamiento local de la app no está disponible. Vuelve a intentarlo cuando se pueda abrir el almacenamiento."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La synchronisation iCloud est suspendue, car le stockage local de l’app est indisponible. Réessayez lorsque le stockage pourra être ouvert."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La sincronizzazione di iCloud è in pausa perché l’archiviazione locale dell’app non è disponibile. Riprova quando sarà possibile aprire l’archivio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アプリのローカルストレージを利用できないため、iCloud同期を一時停止しました。ストレージを開けるようになったら再試行してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "앱 로컬 저장소를 사용할 수 없어 iCloud 동기화를 일시 중지했습니다. 저장소가 열릴 수 있게 된 뒤 다시 시도하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "由于应用本地存储不可用，iCloud 同步已暂停。存储恢复可用后请重试。"
+          }
+        }
+      }
+    },
+
     "settings.sync.full.identityConflict" : {
       "comment" : "Held identities direct users to the version comparison below; originals and unrelated synchronization are preserved.",
       "extractionState" : "manual",
@@ -97479,377 +97482,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "存储任务、角色、分析结果、邮件正文、会议音频与转写、例程、词汇、设置和账户连接信息。不包含健康数据、操作系统权限以及可重新下载的模型文件。需要启用 iCloud 钥匙串，且此选择与向 ChatGPT 发送内容的授权无关。"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.appData" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App-Daten"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App data"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datos de la app"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Données de l’app"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dati dell’app"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "アプリデータ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "앱 데이터"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "应用数据"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.export" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud-Upload"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud upload"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Carga en iCloud"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Envoi vers iCloud"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Caricamento su iCloud"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloudへアップロード"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 올리기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "上传到 iCloud"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.import" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud-Download"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud download"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Descarga de iCloud"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Téléchargement iCloud"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Download da iCloud"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloudからダウンロード"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 내려받기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从 iCloud 下载"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.legacy" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Frühere App-Daten"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Earlier app data"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datos anteriores de la app"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Anciennes données de l’app"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dati precedenti dell’app"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "以前のアプリデータ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이전 앱 데이터"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "旧版应用数据"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.prepare" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud-Konto und Speicher vorbereiten"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud account and store preparation"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preparación de la cuenta y el almacenamiento de iCloud"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Préparation du compte et du stockage iCloud"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preparazione dell’account e dell’archivio iCloud"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloudアカウント・ストレージの準備"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 계정·저장소 준비"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 账户与存储准备"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.reconcile" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App-Daten prüfen und wiederherstellen"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App-data validation and restore"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Validación y restauración de datos"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Validation et restauration des données"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifica e ripristino dei dati"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "アプリデータの検証・復元"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "앱 데이터 검증·복원"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "应用数据验证与恢复"
-          }
-        }
-      }
-    },
-    "settings.sync.full.phase.setup" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud-Einrichtung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud setup"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Configuración de iCloud"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Configuration iCloud"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Configurazione iCloud"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloudの初期設定"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 초기화"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 初始化"
           }
         }
       }
@@ -117057,59 +116689,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "优先级（可选）"
-          }
-        }
-      }
-    },
-    "원본 데이터는 보존되어 있습니다. 기기 잠금을 해제하고 다시 시도하세요. 저장소를 열기 전에는 데이터를 변경하지 않습니다." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die ursprünglichen Daten bleiben erhalten. Entsperre das Gerät und versuche es erneut. Vor dem Öffnen des Datenspeichers werden keine Daten geändert."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your original data has been preserved. Unlock the device and try again. No changes will be saved until storage is available."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tus datos originales se han conservado. Desbloquea el dispositivo y vuelve a intentarlo. No se modificarán los datos hasta que se pueda abrir el almacenamiento."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Les données d’origine ont été préservées. Déverrouillez l’appareil et réessayez. Aucune donnée ne sera modifiée tant que le stockage ne sera pas ouvert."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "I dati originali sono stati conservati. Sblocca il dispositivo e riprova. I dati non verranno modificati finché non sarà possibile aprire l'archivio."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "元のデータは保持されています。デバイスのロックを解除してから、もう一度お試しください。ストレージを開くまでデータは変更しません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "원본 데이터는 보존되어 있습니다. 기기 잠금을 해제하고 다시 시도하세요. 저장소를 열기 전에는 데이터를 변경하지 않습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原始数据已保留。请解锁设备后重试。在打开存储空间之前，不会更改任何数据。"
           }
         }
       }
