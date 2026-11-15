@@ -20,7 +20,7 @@ final class AppDataContainer: ObservableObject {
     @Published private(set) var meetingStoreGeneration: Int = 0
     @Published private(set) var hasPersistentMeetingStore = false
     @Published private(set) var vocabularyDependencies: UserVocabularyDependencies?
-    private var protectedDataObserver: NSObjectProtocol?
+    private var protectedDataObservers: [NSObjectProtocol] = []
     private let meetingStoreDirectory: URL
     private let protectedDataAvailability: () -> Bool
     private let persistentMeetingContainerFactory: (URL, Bool) throws -> ModelContainer?
@@ -391,16 +391,31 @@ final class AppDataContainer: ObservableObject {
     }
 
     private func observeProtectedDataAvailability() {
-        guard protectedDataObserver == nil else { return }
-        protectedDataObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleProtectedDataAvailable()
-            }
-        }
+        guard protectedDataObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        protectedDataObservers = [
+            center.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleProtectedDataAvailable()
+                }
+            },
+            // `isProtectedDataAvailable` can read false while the app is still launching, and the
+            // availability notification never follows when data was already unlocked. Activation
+            // re-probes only the meeting store; it must not rebuild a failed primary store.
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.openMeetingStoreIfPossible()
+                }
+            },
+        ]
     }
 
     @MainActor
@@ -465,9 +480,8 @@ final class AppDataContainer: ObservableObject {
     }
 
     private func stopObservingProtectedData() {
-        guard let protectedDataObserver else { return }
-        NotificationCenter.default.removeObserver(protectedDataObserver)
-        self.protectedDataObserver = nil
+        protectedDataObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        protectedDataObservers = []
     }
 
     nonisolated static func meetingDirectory() -> URL {

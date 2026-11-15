@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import Testing
+import UIKit
 @testable import todo
 
 @MainActor
@@ -370,6 +371,37 @@ struct AppDataContainerMigrationTests {
             #expect(reopened.meetingStoreGeneration == 1)
             #expect(try reopened.meetingContainer.mainContext.fetchCount(FetchDescriptor<MeetingRecord>()) == 1)
         }
+    }
+
+    @Test("Activation reopens a meeting store that launch misread as locked, without rebuilding primary")
+    func activationReopensMeetingStoreAfterEarlyLaunchProbe() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // An in-memory primary would be rebuilt by the protected-data path; activation must not do that.
+        let primary = try ModelContainer(
+            for: AppDataContainer.appSchema,
+            configurations: [ModelConfiguration(schema: AppDataContainer.appSchema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        var protectedDataAvailable = false
+        let appData = AppDataContainer(
+            primaryContainer: primary,
+            meetingDirectory: directory.appendingPathComponent("Meetings", isDirectory: true),
+            protectedDataAvailability: { protectedDataAvailable },
+            registerAsShared: false,
+            observeProtectedDataChanges: true
+        )
+        #expect(!appData.isMeetingStoreAvailable)
+
+        protectedDataAvailable = true
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        for _ in 0..<50 where !appData.isMeetingStoreAvailable {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(appData.isMeetingStoreAvailable)
+        #expect(appData.meetingStoreGeneration == 1)
+        #expect(appData.rebuildID == 0)
+        #expect(appData.container === primary)
     }
 
     @Test("QA import uses app schema in memory without creating its disk URL")
