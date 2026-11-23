@@ -890,7 +890,10 @@ struct EmailDetailView: View {
         switch provider {
         case .gmail:
             if isGmailAuthenticated {
-                let synced = await MailboxIncrementalSyncCoordinator.shared.sync(provider: .gmail)
+                let synced = await MailboxIncrementalSyncCoordinator.shared.sync(
+                    provider: .gmail,
+                    forceDiscovery: true
+                )
                 guard !Task.isCancelled, selectedAccount(for: provider) == account else { return }
                 todoCount = await EmailAutomationOrchestrator.shared.analyzeNow(provider: .gmail, namespace: account)
                 guard !Task.isCancelled, selectedAccount(for: provider) == account else { return }

@@ -8,6 +8,7 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     var fetchInboxPageCalls: [String?] = []
     var fetchInboxUpdatesCalls: [String] = []
     var fetchInboxMessageIDsCalls: Int = 0
+    var readPriorities: [GmailIMAPReadPriority] = []
     var trashMessageIDs: [String] = []
 
     var pageResponses: [MailboxPage] = []
@@ -31,12 +32,14 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     }
 
     func fetchInboxPage(after cursor: String?) async throws -> MailboxPage {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxPageCalls.append(cursor)
         if !pageResponses.isEmpty { return pageResponses.removeFirst() }
         return MailboxPage(messages: [], nextCursor: nil, newestCursor: "baseline:1")
     }
 
     func fetchInboxUpdates(newerThan cursor: String) async throws -> MailboxPage {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxUpdatesCalls.append(cursor)
         if let updateError { throw updateError }
         if suspendNextUpdate {
@@ -68,12 +71,14 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     }
 
     func fetchInboxMessageIDs() async throws -> Set<String> {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxMessageIDsCalls += 1
         if let messageIDsError { throw messageIDsError }
         return messageIDsResponse
     }
 
     func fetchMessageContent(messageID: String) async throws -> MailboxMessageContent {
+        readPriorities.append(GmailIMAPReadPriority.current)
         contentCalls.append(messageID)
         if suspendNextContent {
             suspendNextContent = false
@@ -598,7 +603,7 @@ struct MailboxIncrementalSyncCoordinatorTests {
         #expect(cursorStore.cursor(for: .outlook, namespace: "user@outlook.com") == "42:103")
     }
 
-    @Test("Gmail discovery follows a persisted ten-minute cadence")
+    @Test("Gmail discovery follows a persisted ten-minute cadence and explicit fetch bypasses it")
     func gmailDiscoveryCadencePersistsAcrossCoordinators() async throws {
         let defaults = makeDefaults()
         defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
@@ -617,23 +622,77 @@ struct MailboxIncrementalSyncCoordinatorTests {
                 resolveProvider: { _ in provider },
                 ensureReady: { _, _, _ in true },
                 defaults: defaults,
+                enqueueAnalysis: { _, _ in },
                 now: { currentTime }
             )
         }
 
         #expect(MailboxPagingPolicy.discoveryMinimumInterval(for: .gmail) == 10 * 60)
-        #expect(await makeCoordinator().discover(provider: .gmail))
+        let coordinator = makeCoordinator()
+        #expect(await coordinator.discover(provider: .gmail))
         #expect(provider.fetchInboxPageCalls.count == 1)
         #expect(provider.fetchInboxUpdatesCalls.count == 1)
+        #expect(provider.readPriorities.allSatisfy { $0 == .background })
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
 
         let restoredCoordinator = makeCoordinator()
         currentTime = currentTime.addingTimeInterval(599)
         #expect(await restoredCoordinator.discover(provider: .gmail))
         #expect(provider.fetchInboxUpdatesCalls.count == 1)
+        #expect(await restoredCoordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 1)
 
         currentTime = currentTime.addingTimeInterval(1)
         #expect(await restoredCoordinator.discover(provider: .gmail))
         #expect(provider.fetchInboxUpdatesCalls.count == 2)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await restoredCoordinator.sync(provider: .gmail, forceDiscovery: true))
+        #expect(provider.fetchInboxUpdatesCalls.count == 3)
+        #expect(provider.readPriorities.last == .foreground)
+        #expect(await restoredCoordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
+
+        currentTime = currentTime.addingTimeInterval(599)
+        #expect(await makeCoordinator().discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 3)
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await makeCoordinator().discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 4)
+    }
+
+    @Test("a Gmail readiness failure does not consume the discovery interval")
+    func gmailReadinessFailureDoesNotConsumeDiscoveryInterval() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let cursorStore = MailboxUpdateCursorStore(defaults: defaults)
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        var currentTime = Date(timeIntervalSince1970: 3_000_000)
+        var isReady = false
+        let persistedAttemptKey = "pieroot.todo.mailbox.gmail.lastDiscovery.v1.user@gmail.com"
+        let coordinator = MailboxIncrementalSyncCoordinator(
+            cursorStore: cursorStore,
+            localStore: localStore,
+            makeContext: { context },
+            resolveProvider: { _ in provider },
+            ensureReady: { _, _, _ in isReady },
+            defaults: defaults,
+            enqueueAnalysis: { _, _ in },
+            now: { currentTime }
+        )
+
+        #expect(await coordinator.discover(provider: .gmail) == false)
+        #expect(provider.fetchInboxPageCalls.isEmpty)
+        #expect(defaults.object(forKey: persistedAttemptKey) == nil)
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
+
+        isReady = true
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await coordinator.discover(provider: .gmail))
+        #expect(provider.fetchInboxPageCalls.count == 1)
+        #expect(defaults.object(forKey: persistedAttemptKey) as? Date == currentTime)
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
     }
 
 }

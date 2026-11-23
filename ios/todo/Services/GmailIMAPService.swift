@@ -434,51 +434,118 @@ actor NetworkIMAPCommandTransport: IMAPPreAuthCapabilityProbing {
     }
 }
 
-/// Per-install cap for logical Gmail reads, not a Google-published IMAP quota.
-/// Persist the next slot so restarting this app cannot reset its local ceiling.
-/// Other mail clients and devices have independent budgets.
+/// Automatic mailbox work leaves two of six per-install Gmail read slots available
+/// for foreground actions. Google publishes no per-minute IMAP request quota.
+nonisolated enum GmailIMAPReadPriority: Sendable, Equatable {
+    case foreground
+    case background
+
+    @TaskLocal static var current: Self = .foreground
+}
+
 nonisolated struct GmailIMAPReadBudget: Sendable {
     nonisolated static let maximumReadsPerMinute = 6
-    nonisolated static let minimumSpacing = 60 / Double(maximumReadsPerMinute) + 0.1
+    nonisolated static let maximumBackgroundReadsPerMinute = 4
+    nonisolated static let rollingWindow: TimeInterval = 60
+    nonisolated static let boundarySafetyMargin: TimeInterval = 0.1
 
-    private(set) var nextReadAt: Date?
+    private(set) var recentReadAt: [Date]
+    private(set) var recentBackgroundReadAt: [Date]
 
-    init(nextReadAt: Date? = nil) {
-        self.nextReadAt = nextReadAt
+    init(recentReadAt: [Date] = [], recentBackgroundReadAt: [Date] = []) {
+        self.recentReadAt = recentReadAt
+        self.recentBackgroundReadAt = recentBackgroundReadAt
     }
 
-    mutating func reserve(at now: Date) -> Date {
-        let reservedAt = max(now, nextReadAt ?? now)
-        nextReadAt = reservedAt.addingTimeInterval(Self.minimumSpacing)
-        return reservedAt
+    mutating func reserve(at now: Date, priority: GmailIMAPReadPriority) -> Date? {
+        prune(at: now)
+        guard hasCapacity(priority) else { return nil }
+        recentReadAt.append(now)
+        if priority == .background {
+            recentBackgroundReadAt.append(now)
+        }
+        return now
+    }
+
+    mutating func nextAvailableAt(at now: Date, priority: GmailIMAPReadPriority) -> Date {
+        prune(at: now)
+        guard !hasCapacity(priority) else { return now }
+        let blockingReads = priority == .background
+            && recentBackgroundReadAt.count >= Self.maximumBackgroundReadsPerMinute
+            ? recentBackgroundReadAt
+            : recentReadAt
+        return (blockingReads.min() ?? now)
+            .addingTimeInterval(Self.rollingWindow + Self.boundarySafetyMargin)
+    }
+
+    private func hasCapacity(_ priority: GmailIMAPReadPriority) -> Bool {
+        recentReadAt.count < Self.maximumReadsPerMinute
+            && (priority == .foreground
+                || recentBackgroundReadAt.count < Self.maximumBackgroundReadsPerMinute)
+    }
+
+    private mutating func prune(at now: Date) {
+        recentReadAt.removeAll { now.timeIntervalSince($0) >= Self.rollingWindow }
+        recentBackgroundReadAt.removeAll { now.timeIntervalSince($0) >= Self.rollingWindow }
     }
 }
 
 actor GmailIMAPReadLimiter {
-    nonisolated static let persistenceKey = "pieroot.todo.gmail.readBudget.nextReadAt.v1"
+    nonisolated static let recentReadsPersistenceKey = "pieroot.todo.gmail.readBudget.recentReads.v2"
+    nonisolated static let recentBackgroundReadsPersistenceKey =
+        "pieroot.todo.gmail.readBudget.recentBackgroundReads.v2"
+    nonisolated static let legacyPersistenceKey = "pieroot.todo.gmail.readBudget.nextReadAt.v1"
 
     private let defaults: UserDefaults
     private var budget: GmailIMAPReadBudget
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        budget = GmailIMAPReadBudget(nextReadAt: defaults.object(forKey: Self.persistenceKey) as? Date)
+        var recentReads = defaults.array(forKey: Self.recentReadsPersistenceKey) as? [Date] ?? []
+        let recentBackgroundReads =
+            defaults.array(forKey: Self.recentBackgroundReadsPersistenceKey) as? [Date] ?? []
+        if recentReads.isEmpty,
+           let legacyNextReadAt = defaults.object(forKey: Self.legacyPersistenceKey) as? Date {
+            let lastLegacyReservation = legacyNextReadAt.addingTimeInterval(-10.1)
+            let legacyReadCount = GmailIMAPReadBudget.maximumReadsPerMinute
+            recentReads = (0..<legacyReadCount).map { index in
+                lastLegacyReservation.addingTimeInterval(-Double(legacyReadCount - index - 1) * 10.1)
+            }
+            defaults.set(recentReads, forKey: Self.recentReadsPersistenceKey)
+            defaults.set(recentBackgroundReads, forKey: Self.recentBackgroundReadsPersistenceKey)
+        }
+        if defaults.object(forKey: Self.legacyPersistenceKey) != nil {
+            defaults.removeObject(forKey: Self.legacyPersistenceKey)
+        }
+        budget = GmailIMAPReadBudget(
+            recentReadAt: recentReads,
+            recentBackgroundReadAt: recentBackgroundReads
+        )
     }
 
-    func reserveReadOperation(at now: Date) -> Date {
-        let reservedAt = budget.reserve(at: now)
-        defaults.set(budget.nextReadAt, forKey: Self.persistenceKey)
+    func waitUntilAvailable(priority: GmailIMAPReadPriority) async throws {
+        while true {
+            try Task.checkCancellation()
+            let now = Date()
+            let availableAt = budget.nextAvailableAt(at: now, priority: priority)
+            if availableAt <= now { return }
+            try await Task.sleep(for: .seconds(availableAt.timeIntervalSince(now)))
+        }
+    }
+
+    func reserveReadOperation(
+        at now: Date,
+        priority: GmailIMAPReadPriority = .foreground
+    ) -> Date? {
+        guard let reservedAt = budget.reserve(at: now, priority: priority) else { return nil }
+        persistBudget()
         return reservedAt
     }
 
-    func waitForNextRead() async throws {
-        try Task.checkCancellation()
-        let now = Date()
-        let reservedAt = reserveReadOperation(at: now)
-        let delay = reservedAt.timeIntervalSince(now)
-        if delay > 0 {
-            try await Task.sleep(for: .seconds(delay))
-        }
+
+    private func persistBudget() {
+        defaults.set(budget.recentReadAt, forKey: Self.recentReadsPersistenceKey)
+        defaults.set(budget.recentBackgroundReadAt, forKey: Self.recentBackgroundReadsPersistenceKey)
     }
 }
 
@@ -548,24 +615,34 @@ actor GmailIMAPService: MailboxPagingProvider {
             commandWaiters.removeFirst().resume()
         }
     }
-    private func reserveReadOperation() async throws {
-        try await readLimiter?.waitForNextRead()
-    }
-    private func acquireReadCommandTurn() async throws {
+
+    private func acquireReadCommandTurn(requireAuthenticatedAccount: Bool = true) async throws {
         let accountAtRequest = account
         let generationAtRequest = generationToken
-        await acquireCommandTurn()
-        do {
+        let priority = GmailIMAPReadPriority.current
+        while true {
             try Task.checkCancellation()
-            if let accountAtRequest,
-               account != accountAtRequest || generationToken != generationAtRequest {
-                throw CancellationError()
+            try await readLimiter?.waitUntilAvailable(priority: priority)
+            await acquireCommandTurn()
+            do {
+                try Task.checkCancellation()
+                if let accountAtRequest,
+                   account != accountAtRequest || generationToken != generationAtRequest {
+                    throw CancellationError()
+                }
+                if requireAuthenticatedAccount, account == nil {
+                    throw GmailIMAPError.missingCredential
+                }
+                if let readLimiter,
+                   await readLimiter.reserveReadOperation(at: Date(), priority: priority) == nil {
+                    releaseCommandTurn()
+                    continue
+                }
+                return
+            } catch {
+                releaseCommandTurn()
+                throw error
             }
-            guard account != nil else { throw GmailIMAPError.missingCredential }
-            try await reserveReadOperation()
-        } catch {
-            releaseCommandTurn()
-            throw error
         }
     }
 
@@ -598,16 +675,14 @@ actor GmailIMAPService: MailboxPagingProvider {
 
     /// Connection settings require proof of message access, not only a successful LOGIN.
     func validateConnection(email: String, backgroundEnabled: Bool) async throws {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn(requireAuthenticatedAccount: false)
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         do {
             let canonicalAccount = IMAPCredentialStore.canonicalAccount(email)
             if account == canonicalAccount, await transport.isConnected {
-                try await reserveReadOperation()
                 _ = try await selectInbox(verifyingMessageRetrieval: true)
             } else {
-                try await reserveReadOperation()
                 try await performAuthenticate(
                     email: email,
                     backgroundEnabled: backgroundEnabled,
@@ -624,7 +699,7 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
     func authenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn(requireAuthenticatedAccount: false)
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         do {
@@ -634,6 +709,7 @@ actor GmailIMAPService: MailboxPagingProvider {
             throw error
         }
     }
+
 
     func disconnect() async {
         await acquireCommandTurn()
@@ -732,7 +808,6 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
     private func performAuthenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        try await reserveReadOperation()
         generationToken += 1
         await transport.close()
         account = nil

@@ -248,7 +248,7 @@ struct GmailIMAPServiceTests {
         }
     }
 
-    @Test("cancelling a queued validation preserves a live Gmail session")
+    @Test("cancelling a rate-limited validation preserves a live Gmail session")
     func cancelledValidationWaitPreservesLiveSession() async throws {
         try await AIProviderTestIsolation.shared.withLock {
             try setupCredentials()
@@ -257,8 +257,11 @@ struct GmailIMAPServiceTests {
             let suiteName = "CancelledGmailValidationTests.\(UUID().uuidString)"
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
-            let nextReadAt = Date().addingTimeInterval(60)
-            defaults.set(nextReadAt, forKey: GmailIMAPReadLimiter.persistenceKey)
+            let recentReads = Array(
+                repeating: Date(),
+                count: GmailIMAPReadBudget.maximumReadsPerMinute
+            )
+            defaults.set(recentReads, forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey)
 
             let transport = ScriptedIMAPTransport()
             setupAuth(transport: transport, messageCount: 1)
@@ -272,21 +275,21 @@ struct GmailIMAPServiceTests {
             let validation = Task {
                 try await service.validateConnection(email: email, backgroundEnabled: false)
             }
-            for _ in 0..<100 where (defaults.object(forKey: GmailIMAPReadLimiter.persistenceKey) as? Date) == nextReadAt {
-                await Task.yield()
-            }
-            #expect((defaults.object(forKey: GmailIMAPReadLimiter.persistenceKey) as? Date) != nextReadAt)
-
+            try await Task.sleep(for: .milliseconds(10))
             validation.cancel()
             await #expect(throws: CancellationError.self) {
                 try await validation.value
             }
             #expect(await service.authenticatedAccount == email)
             #expect(transport.commands.filter { $0 == "CLOSE" }.count == closeCount)
+            #expect(
+                defaults.array(forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey) as? [Date]
+                    == recentReads
+            )
         }
     }
 
-    @Test("Gmail read budget caps six logical reads per minute and persists across restart")
+    @Test("Gmail read budget caps six rolling reads and persists across restart")
     func gmailReadBudgetCapsRollingWindowAndPersists() async throws {
         let suiteName = "GmailReadBudgetTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -296,8 +299,11 @@ struct GmailIMAPServiceTests {
 
         var reservations = [Date]()
         for _ in 0..<12 {
-            reservations.append(await limiter.reserveReadOperation(at: start))
+            if let reservation = await limiter.reserveReadOperation(at: start) {
+                reservations.append(reservation)
+            }
         }
+        #expect(reservations.count == GmailIMAPReadBudget.maximumReadsPerMinute)
 
         for windowStart in reservations {
             let readsInWindow = reservations.filter {
@@ -306,14 +312,55 @@ struct GmailIMAPServiceTests {
             #expect(readsInWindow <= GmailIMAPReadBudget.maximumReadsPerMinute)
         }
 
-        let persistedNextRead = try #require(defaults.object(
-            forKey: GmailIMAPReadLimiter.persistenceKey
-        ) as? Date)
-        let restoredLimiter = GmailIMAPReadLimiter(defaults: defaults)
-        #expect(
-            await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(5))
-                == persistedNextRead
+        let persistedReads = try #require(
+            defaults.array(forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey) as? [Date]
         )
+        #expect(persistedReads.count == GmailIMAPReadBudget.maximumReadsPerMinute)
+        let restoredLimiter = GmailIMAPReadLimiter(defaults: defaults)
+        #expect(await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(5)) == nil)
+        #expect(await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(60.1)) != nil)
+    }
+
+    @Test("automatic Gmail reads leave two rolling-window slots for foreground actions")
+    func gmailBackgroundReadsReserveForegroundCapacity() async throws {
+        let suiteName = "GmailReadPriorityTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 150_000)
+
+        for _ in 0..<GmailIMAPReadBudget.maximumBackgroundReadsPerMinute {
+            #expect(
+                await limiter.reserveReadOperation(at: start, priority: .background) != nil
+            )
+        }
+        #expect(await limiter.reserveReadOperation(at: start, priority: .background) == nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) != nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) != nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) == nil)
+        #expect(
+            await limiter.reserveReadOperation(
+                at: start.addingTimeInterval(60.1),
+                priority: .background
+            ) != nil
+        )
+    }
+
+    @Test("legacy Gmail spacing state migrates conservatively into the rolling budget")
+    func legacyGmailReadBudgetMigrationPreservesRecentReads() async throws {
+        let suiteName = "LegacyGmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let start = Date(timeIntervalSince1970: 175_000)
+        defaults.set(
+            start.addingTimeInterval(10.1),
+            forKey: GmailIMAPReadLimiter.legacyPersistenceKey
+        )
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+
+        #expect(defaults.object(forKey: GmailIMAPReadLimiter.legacyPersistenceKey) == nil)
+        #expect(await limiter.reserveReadOperation(at: start.addingTimeInterval(5)) == nil)
+        #expect(await limiter.reserveReadOperation(at: start.addingTimeInterval(61)) != nil)
     }
 
     @Test("concurrent Gmail read reservations stay inside the six-per-minute cap")
@@ -324,21 +371,19 @@ struct GmailIMAPServiceTests {
         let limiter = GmailIMAPReadLimiter(defaults: defaults)
         let start = Date(timeIntervalSince1970: 200_000)
 
-        let reservations = await withTaskGroup(of: Date.self, returning: [Date].self) { group in
+        let reservations = await withTaskGroup(of: Date?.self, returning: [Date].self) { group in
             for _ in 0..<12 {
-                group.addTask { await limiter.reserveReadOperation(at: start) }
+                group.addTask {
+                    await limiter.reserveReadOperation(at: start, priority: .foreground)
+                }
             }
             var results = [Date]()
-            for await result in group { results.append(result) }
+            for await result in group {
+                if let result { results.append(result) }
+            }
             return results.sorted()
         }
-
-        for windowStart in reservations {
-            let readsInWindow = reservations.filter {
-                $0 >= windowStart && $0 < windowStart.addingTimeInterval(60)
-            }.count
-            #expect(readsInWindow <= GmailIMAPReadBudget.maximumReadsPerMinute)
-        }
+        #expect(reservations.count == GmailIMAPReadBudget.maximumReadsPerMinute)
     }
 
     @Test("verifies readable and explicitly empty inboxes before saving", arguments: [UInt32(0), UInt32(1)])
