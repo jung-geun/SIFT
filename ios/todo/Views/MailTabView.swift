@@ -1036,7 +1036,7 @@ struct MailTabView: View {
                         Task {
                             await MailboxIncrementalSyncCoordinator.shared.sync(
                                 provider: selectedProvider,
-                                minimumInterval: MailboxPagingPolicy.updatesMinimumInterval
+                                minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: selectedProvider)
                             )
                         }
                     }

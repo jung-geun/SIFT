@@ -8,8 +8,8 @@ import SwiftData
 /// (`MailboxPagingState.nextCursor`, driven from `MailTabView`). Local action
 /// analysis consumes durable complete bodies, never a second network cursor.
 /// This coordinator keeps local mailbox metadata and a bounded
-/// backlog of complete bodies current independently of AI analysis: on independent
-/// 45-second foreground lanes and opportunistic, OS-bounded background refresh.
+/// backlog of complete bodies independently: Gmail discovery runs every 10 minutes,
+/// while body hydration uses a separate, rate-limited foreground lane.
 ///
 /// A durable per-provider cursor is only advanced after every local commit for that
 /// page succeeds, so a crash, save failure, or thrown provider error always leaves the
@@ -17,6 +17,7 @@ import SwiftData
 @MainActor
 final class MailboxIncrementalSyncCoordinator {
     static let shared = MailboxIncrementalSyncCoordinator()
+    private static let gmailLastDiscoveryAttemptPrefix = "pieroot.todo.mailbox.gmail.lastDiscovery.v1."
 
     private let cursorStore: MailboxUpdateCursorStore
     private let localStore: MailboxLocalStore
@@ -102,14 +103,17 @@ final class MailboxIncrementalSyncCoordinator {
                         } else {
                             _ = await self.discover(
                                 provider: provider,
-                                minimumInterval: MailboxPagingPolicy.updatesMinimumInterval
+                                minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: provider)
                             )
                             if let namespace = self.namespace(for: provider) {
                                 self.enqueueAnalysis(provider, namespace)
                             }
                         }
                         guard !Task.isCancelled else { return }
-                        try? await Task.sleep(for: .seconds(MailboxPagingPolicy.pollInterval))
+                        let interval = hydrateBodies || provider == .outlook
+                            ? MailboxPagingPolicy.pollInterval
+                            : MailboxPagingPolicy.gmailDiscoveryMinimumInterval
+                        try? await Task.sleep(for: .seconds(interval))
                     }
                 })
             }
@@ -132,7 +136,7 @@ final class MailboxIncrementalSyncCoordinator {
                 group.addTask { @MainActor in
                     await self.sync(
                         provider: provider,
-                        minimumInterval: MailboxPagingPolicy.updatesMinimumInterval,
+                        minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: provider),
                         backgroundOnly: backgroundOnly
                     )
                 }
@@ -169,9 +173,12 @@ final class MailboxIncrementalSyncCoordinator {
             readinessFailures.removeValue(forKey: "\(provider.rawValue):\(namespace)")
             resetAnalysisRetries(provider, namespace)
         }
+        let effectiveMinimumInterval = provider == .gmail
+            ? max(minimumInterval, MailboxPagingPolicy.gmailDiscoveryMinimumInterval)
+            : minimumInterval
         return await coalesce(provider: provider, lane: .discovery, backgroundOnly: backgroundOnly) {
             await self.discoverNow(
-                provider: provider, minimumInterval: minimumInterval, backgroundOnly: backgroundOnly
+                provider: provider, minimumInterval: effectiveMinimumInterval, backgroundOnly: backgroundOnly
             )
         }
     }
@@ -183,14 +190,22 @@ final class MailboxIncrementalSyncCoordinator {
     ) async -> Bool {
         guard let namespace = namespace(for: provider) else { return false }
         let attemptKey = "\(provider.rawValue):\(namespace)"
-        guard minimumInterval <= 0
-            || lastAttempt[attemptKey] == nil
-            || now().timeIntervalSince(lastAttempt[attemptKey]!) >= minimumInterval
-        else { return true }
+        let persistedAttemptKey = provider == .gmail
+            ? Self.gmailLastDiscoveryAttemptPrefix + namespace
+            : nil
+        let persistedAttempt = persistedAttemptKey.flatMap { defaults.object(forKey: $0) as? Date }
+        let previousAttempt = [lastAttempt[attemptKey], persistedAttempt].compactMap { $0 }.max()
+        let attemptTime = now()
+        if let previousAttempt,
+           minimumInterval > 0,
+           attemptTime.timeIntervalSince(previousAttempt) < minimumInterval {
+            return true
+        }
         let generation = syncGeneration[provider, default: 0]
-
-        lastAttempt[attemptKey] = now()
-
+        lastAttempt[attemptKey] = attemptTime
+        if let persistedAttemptKey {
+            defaults.set(attemptTime, forKey: persistedAttemptKey)
+        }
         guard await ready(provider, namespace: namespace, backgroundOnly: backgroundOnly),
               isCurrent(provider: provider, namespace: namespace, generation: generation)
         else { return false }
@@ -313,9 +328,8 @@ final class MailboxIncrementalSyncCoordinator {
         }
     }
 
-    /// Authentication is shared by both account lanes. Only Outlook's existing
-    /// authentication-rejection error receives exponential backoff. Transient
-    /// failures coalesce for one short interval, then retry at the next poll.
+    /// Authentication is shared by both account lanes. Gmail readiness failures wait
+    /// through its 10-minute discovery interval; Outlook rejection uses exponential backoff.
     private func ready(_ provider: MailProvider, namespace: String, backgroundOnly: Bool) async -> Bool {
         await coalesce(provider: provider, lane: .readiness, backgroundOnly: backgroundOnly) {
             let key = "\(provider.rawValue):\(namespace)"
@@ -348,7 +362,7 @@ final class MailboxIncrementalSyncCoordinator {
                 let count = rejectedCredential ? min(7, (self.readinessFailures[key]?.count ?? 0) + 1) : 0
                 let delay = rejectedCredential
                     ? min(3600, 60 * Double(1 << (count - 1)))
-                    : MailboxPagingPolicy.updatesMinimumInterval
+                    : MailboxPagingPolicy.discoveryMinimumInterval(for: provider)
                 self.readinessFailures[key] = ReadinessFailure(
                     count: count, retryAt: self.now().addingTimeInterval(delay),
                     sessionGeneration: await self.sessionGeneration(provider)

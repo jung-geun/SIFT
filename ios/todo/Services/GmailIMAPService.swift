@@ -434,11 +434,60 @@ actor NetworkIMAPCommandTransport: IMAPPreAuthCapabilityProbing {
     }
 }
 
+/// Per-install cap for logical Gmail reads, not a Google-published IMAP quota.
+/// Persist the next slot so restarting this app cannot reset its local ceiling.
+/// Other mail clients and devices have independent budgets.
+nonisolated struct GmailIMAPReadBudget: Sendable {
+    nonisolated static let maximumReadsPerMinute = 6
+    nonisolated static let minimumSpacing = 60 / Double(maximumReadsPerMinute) + 0.1
+
+    private(set) var nextReadAt: Date?
+
+    init(nextReadAt: Date? = nil) {
+        self.nextReadAt = nextReadAt
+    }
+
+    mutating func reserve(at now: Date) -> Date {
+        let reservedAt = max(now, nextReadAt ?? now)
+        nextReadAt = reservedAt.addingTimeInterval(Self.minimumSpacing)
+        return reservedAt
+    }
+}
+
+actor GmailIMAPReadLimiter {
+    nonisolated static let persistenceKey = "pieroot.todo.gmail.readBudget.nextReadAt.v1"
+
+    private let defaults: UserDefaults
+    private var budget: GmailIMAPReadBudget
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        budget = GmailIMAPReadBudget(nextReadAt: defaults.object(forKey: Self.persistenceKey) as? Date)
+    }
+
+    func reserveReadOperation(at now: Date) -> Date {
+        let reservedAt = budget.reserve(at: now)
+        defaults.set(budget.nextReadAt, forKey: Self.persistenceKey)
+        return reservedAt
+    }
+
+    func waitForNextRead() async throws {
+        try Task.checkCancellation()
+        let now = Date()
+        let reservedAt = reserveReadOperation(at: now)
+        let delay = reservedAt.timeIntervalSince(now)
+        if delay > 0 {
+            try await Task.sleep(for: .seconds(delay))
+        }
+    }
+}
+
 actor GmailIMAPService: MailboxPagingProvider {
     static let shared = GmailIMAPService()
     let provider: MailProvider = .gmail
 
     private let transport: IMAPCommandTransport
+    private let readLimiter: GmailIMAPReadLimiter?
     private static let metadataFetchAttributes = "(UID FLAGS X-GM-MSGID X-GM-THRID INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID DATE)])"
     private var account: String?
     private var uidValidity: String?
@@ -457,8 +506,14 @@ actor GmailIMAPService: MailboxPagingProvider {
     private var isCommandBusy = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(transport: IMAPCommandTransport = NetworkIMAPCommandTransport()) {
+    init() {
+        self.transport = NetworkIMAPCommandTransport()
+        self.readLimiter = GmailIMAPReadLimiter()
+    }
+
+    init(transport: IMAPCommandTransport, readLimiter: GmailIMAPReadLimiter? = nil) {
         self.transport = transport
+        self.readLimiter = readLimiter
     }
     var authenticatedAccount: String? {
         get async {
@@ -491,6 +546,26 @@ actor GmailIMAPService: MailboxPagingProvider {
             isCommandBusy = false
         } else {
             commandWaiters.removeFirst().resume()
+        }
+    }
+    private func reserveReadOperation() async throws {
+        try await readLimiter?.waitForNextRead()
+    }
+    private func acquireReadCommandTurn() async throws {
+        let accountAtRequest = account
+        let generationAtRequest = generationToken
+        await acquireCommandTurn()
+        do {
+            try Task.checkCancellation()
+            if let accountAtRequest,
+               account != accountAtRequest || generationToken != generationAtRequest {
+                throw CancellationError()
+            }
+            guard account != nil else { throw GmailIMAPError.missingCredential }
+            try await reserveReadOperation()
+        } catch {
+            releaseCommandTurn()
+            throw error
         }
     }
 
@@ -527,11 +602,21 @@ actor GmailIMAPService: MailboxPagingProvider {
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         do {
-            try await performAuthenticate(
-                email: email,
-                backgroundEnabled: backgroundEnabled,
-                verifyingMessageRetrieval: true
-            )
+            let canonicalAccount = IMAPCredentialStore.canonicalAccount(email)
+            if account == canonicalAccount, await transport.isConnected {
+                try await reserveReadOperation()
+                _ = try await selectInbox(verifyingMessageRetrieval: true)
+            } else {
+                try await reserveReadOperation()
+                try await performAuthenticate(
+                    email: email,
+                    backgroundEnabled: backgroundEnabled,
+                    verifyingMessageRetrieval: true
+                )
+            }
+        } catch is CancellationError {
+            if !(await transport.isConnected) { await performDisconnect() }
+            throw CancellationError()
         } catch {
             await performDisconnect()
             throw error
@@ -557,28 +642,28 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
     func fetchInboxPage(after cursor: String?) async throws -> MailboxPage {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxPage(after: cursor)
     }
 
     func fetchInboxUpdates(newerThan cursor: String) async throws -> MailboxPage {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxUpdates(newerThan: cursor)
     }
 
     func fetchInboxMessageIDs() async throws -> Set<String> {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxMessageIDs()
     }
 
     func fetchMessageContent(messageID: String) async throws -> MailboxMessageContent {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchMessageContent(messageID: messageID)
@@ -647,6 +732,7 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
     private func performAuthenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
+        try await reserveReadOperation()
         generationToken += 1
         await transport.close()
         account = nil

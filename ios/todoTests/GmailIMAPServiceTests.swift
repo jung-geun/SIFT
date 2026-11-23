@@ -222,6 +222,125 @@ struct GmailIMAPServiceTests {
         }
     }
 
+    @Test("Gmail validation reuses a live session without rereading the stored credential")
+    func validateLiveGmailSessionWithoutReauthentication() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            try setupCredentials()
+            defer { cleanupCredentials() }
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 1)
+            transport.addRoute(matching: "FETCH *", response: [
+                "* 1 FETCH (UID 7 X-GM-MSGID 900 BODY[HEADER.FIELDS] \(literal("Subject: Mail\r\n\r\n")))",
+                "A0002 OK FETCH"
+            ], once: true)
+            let service = GmailIMAPService(transport: transport)
+            try await service.authenticate(email: email, backgroundEnabled: false)
+
+            let closeCount = transport.commands.filter { $0 == "CLOSE" }.count
+            let loginCount = transport.commands.filter { $0.hasPrefix("LOGIN ") }.count
+            try await service.validateConnection(email: email, backgroundEnabled: false)
+
+            #expect(await service.authenticatedAccount == email)
+            #expect(transport.commands.filter { $0 == "CLOSE" }.count == closeCount)
+            #expect(transport.commands.filter { $0.hasPrefix("LOGIN ") }.count == loginCount)
+            #expect(transport.commands.filter { $0.hasPrefix("FETCH *") }.count == 1)
+        }
+    }
+
+    @Test("cancelling a queued validation preserves a live Gmail session")
+    func cancelledValidationWaitPreservesLiveSession() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            try setupCredentials()
+            defer { cleanupCredentials() }
+
+            let suiteName = "CancelledGmailValidationTests.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let nextReadAt = Date().addingTimeInterval(60)
+            defaults.set(nextReadAt, forKey: GmailIMAPReadLimiter.persistenceKey)
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 1)
+            let service = GmailIMAPService(
+                transport: transport,
+                readLimiter: GmailIMAPReadLimiter(defaults: defaults)
+            )
+            try await service.authenticate(email: email, backgroundEnabled: false)
+            let closeCount = transport.commands.filter { $0 == "CLOSE" }.count
+
+            let validation = Task {
+                try await service.validateConnection(email: email, backgroundEnabled: false)
+            }
+            for _ in 0..<100 where (defaults.object(forKey: GmailIMAPReadLimiter.persistenceKey) as? Date) == nextReadAt {
+                await Task.yield()
+            }
+            #expect((defaults.object(forKey: GmailIMAPReadLimiter.persistenceKey) as? Date) != nextReadAt)
+
+            validation.cancel()
+            await #expect(throws: CancellationError.self) {
+                try await validation.value
+            }
+            #expect(await service.authenticatedAccount == email)
+            #expect(transport.commands.filter { $0 == "CLOSE" }.count == closeCount)
+        }
+    }
+
+    @Test("Gmail read budget caps six logical reads per minute and persists across restart")
+    func gmailReadBudgetCapsRollingWindowAndPersists() async throws {
+        let suiteName = "GmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let start = Date(timeIntervalSince1970: 100_000)
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+
+        var reservations = [Date]()
+        for _ in 0..<12 {
+            reservations.append(await limiter.reserveReadOperation(at: start))
+        }
+
+        for windowStart in reservations {
+            let readsInWindow = reservations.filter {
+                $0 >= windowStart && $0 < windowStart.addingTimeInterval(60)
+            }.count
+            #expect(readsInWindow <= GmailIMAPReadBudget.maximumReadsPerMinute)
+        }
+
+        let persistedNextRead = try #require(defaults.object(
+            forKey: GmailIMAPReadLimiter.persistenceKey
+        ) as? Date)
+        let restoredLimiter = GmailIMAPReadLimiter(defaults: defaults)
+        #expect(
+            await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(5))
+                == persistedNextRead
+        )
+    }
+
+    @Test("concurrent Gmail read reservations stay inside the six-per-minute cap")
+    func concurrentGmailReadReservationsStayWithinCap() async throws {
+        let suiteName = "ConcurrentGmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 200_000)
+
+        let reservations = await withTaskGroup(of: Date.self, returning: [Date].self) { group in
+            for _ in 0..<12 {
+                group.addTask { await limiter.reserveReadOperation(at: start) }
+            }
+            var results = [Date]()
+            for await result in group { results.append(result) }
+            return results.sorted()
+        }
+
+        for windowStart in reservations {
+            let readsInWindow = reservations.filter {
+                $0 >= windowStart && $0 < windowStart.addingTimeInterval(60)
+            }.count
+            #expect(readsInWindow <= GmailIMAPReadBudget.maximumReadsPerMinute)
+        }
+    }
+
     @Test("verifies readable and explicitly empty inboxes before saving", arguments: [UInt32(0), UInt32(1)])
     func verifiesInboxBeforeSaving(messageCount: UInt32) async throws {
         try await AIProviderTestIsolation.shared.withLock {

@@ -412,7 +412,13 @@ struct MailboxPagingState: Equatable {
 enum MailboxPagingPolicy {
     nonisolated static let pageSize = 100
     nonisolated static let updatesMinimumInterval: TimeInterval = 30
+    /// Mirrors Google's Thunderbird IMAP guidance; this is an app cadence,
+    /// not a published Gmail command-rate quota.
+    nonisolated static let gmailDiscoveryMinimumInterval: TimeInterval = 10 * 60
     nonisolated static let pollInterval: TimeInterval = 45
+    nonisolated static func discoveryMinimumInterval(for provider: MailProvider) -> TimeInterval {
+        provider == .gmail ? gmailDiscoveryMinimumInterval : updatesMinimumInterval
+    }
     nonisolated static let backgroundRefreshInterval: TimeInterval = 15 * 60
     nonisolated static let maxUpdateDrainPages = 10
     nonisolated static let bodyPrefetchBatchSize = 8
