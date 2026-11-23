@@ -23,7 +23,6 @@ final class MailCredentialApprovalCenter: ObservableObject {
     @Published var isPresented = false
     @Published private(set) var isAuthenticating = false
     @Published private(set) var failed = false
-    private var deferredIDs: Set<String> = []
     private var notifiedIDs: Set<String> = []
     private let defaults: UserDefaults
     private let notificationsEnabled: Bool
@@ -48,9 +47,6 @@ final class MailCredentialApprovalCenter: ObservableObject {
     ) {
         guard !requests.contains(where: { $0.id == id }) else { return }
         requests.append(Request(id: id, account: account, purpose: purpose, retry: retry))
-        if UIApplication.shared.applicationState == .active, !deferredIDs.contains(id) {
-            isPresented = true
-        }
         if notificationsEnabled, notify, notifiedIDs.insert(id).inserted {
             Task { await postNotificationIfAuthorized() }
         }
@@ -92,7 +88,6 @@ final class MailCredentialApprovalCenter: ObservableObject {
 
     func enterForeground() {
         pruneChangedMailAccounts()
-        if requests.contains(where: { !deferredIDs.contains($0.id) }) { isPresented = true }
     }
 
     func openFromNotification() {
@@ -110,7 +105,6 @@ final class MailCredentialApprovalCenter: ObservableObject {
     }
 
     func deferApproval() {
-        deferredIDs.formUnion(requests.map(\.id))
         isPresented = false
         failed = false
     }

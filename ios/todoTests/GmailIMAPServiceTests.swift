@@ -158,6 +158,29 @@ struct GmailIMAPServiceTests {
         }
     }
 
+    @Test("mail approval stays hidden until the user opens the request")
+    func mailApprovalRequiresExplicitPresentation() throws {
+        let suiteName = "MailApprovalPresentationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let account = "approval-\(UUID().uuidString.lowercased())@example.com"
+        defaults.set(account, forKey: "pieroot.todo.imap.account")
+
+        let center = MailCredentialApprovalCenter(defaults: defaults)
+        center.requireMailApproval(provider: .gmail, namespace: account, restoring: true)
+        #expect(center.requests.count == 1)
+        #expect(!center.isPresented)
+
+        center.enterForeground()
+        #expect(!center.isPresented)
+        center.present()
+        #expect(center.isPresented)
+
+        center.resolveMailApproval(provider: .gmail, namespace: account)
+        #expect(center.requests.isEmpty)
+        #expect(!center.isPresented)
+    }
+
     @Test("connection verification fails closed and preserves the saved password", arguments: ["denied", "disconnected", "missingHeaders", "missingIdentity"], [false, true])
     func connectionVerificationFailsClosed(failure: String, replacingPassword: Bool) async throws {
         try await AIProviderTestIsolation.shared.withLock {

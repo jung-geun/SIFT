@@ -12,6 +12,8 @@
 	<string>With your permission, SIFT reads recent workout and medication history to suggest routines on this device. Each category and source requires your approval; no health data is written.</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>SIFT never writes or changes data in Health. It only reads the workout and medication history you choose to connect.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>메일 앱 비밀번호에 접근하기 전에 Face ID 또는 기기 암호로 본인임을 확인합니다.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>pieroot.todo.emailRefresh</string>
