@@ -657,6 +657,14 @@ struct MailboxIncrementalSyncCoordinatorTests {
         currentTime = currentTime.addingTimeInterval(1)
         #expect(await makeCoordinator().discover(provider: .gmail))
         #expect(provider.fetchInboxUpdatesCalls.count == 4)
+
+        currentTime = currentTime.addingTimeInterval(601)
+        #expect(await restoredCoordinator.nextGmailDiscoveryPollDelay(discoverySucceeded: true) == 0)
+        #expect(
+            await restoredCoordinator.nextGmailDiscoveryPollDelay(discoverySucceeded: false)
+                == MailboxPagingPolicy.pollInterval
+        )
+
     }
 
     @Test("a Gmail readiness failure does not consume the discovery interval")

@@ -99,10 +99,11 @@ final class MailboxIncrementalSyncCoordinator {
                 pollTasks.append(Task { @MainActor [weak self] in
                     while !Task.isCancelled {
                         guard let self else { return }
+                        var discoverySucceeded = true
                         if hydrateBodies {
                             _ = await self.prefetchBodies(provider: provider)
                         } else {
-                            _ = await self.discover(
+                            discoverySucceeded = await self.discover(
                                 provider: provider,
                                 minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: provider)
                             )
@@ -116,7 +117,7 @@ final class MailboxIncrementalSyncCoordinator {
                             : MailboxPagingPolicy.gmailDiscoveryMinimumInterval
                         let delay = hydrateBodies || provider == .outlook
                             ? interval
-                            : self.remainingDiscoveryInterval(for: provider, interval: interval)
+                            : self.nextGmailDiscoveryPollDelay(discoverySucceeded: discoverySucceeded)
                         if delay > 0 {
                             try? await Task.sleep(for: .seconds(delay))
                         }
@@ -148,6 +149,15 @@ final class MailboxIncrementalSyncCoordinator {
         guard let lastAttempt else { return max(interval, readinessDelay) }
         let cadenceDelay = max(0, interval - currentTime.timeIntervalSince(lastAttempt))
         return max(cadenceDelay, readinessDelay)
+    }
+    func nextGmailDiscoveryPollDelay(discoverySucceeded: Bool) -> TimeInterval {
+        let remaining = remainingDiscoveryInterval(
+            for: .gmail,
+            interval: MailboxPagingPolicy.gmailDiscoveryMinimumInterval
+        )
+        return discoverySucceeded
+            ? remaining
+            : max(remaining, MailboxPagingPolicy.pollInterval)
     }
 
 

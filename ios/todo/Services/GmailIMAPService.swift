@@ -626,7 +626,8 @@ actor GmailIMAPService: MailboxPagingProvider {
             await acquireCommandTurn()
             do {
                 try Task.checkCancellation()
-                if let accountAtRequest,
+                if requireAuthenticatedAccount,
+                   let accountAtRequest,
                    account != accountAtRequest || generationToken != generationAtRequest {
                     throw CancellationError()
                 }
