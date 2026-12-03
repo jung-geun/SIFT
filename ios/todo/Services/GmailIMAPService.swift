@@ -8,6 +8,20 @@ nonisolated protocol IMAPCommandTransport: Sendable {
     func close() async
 }
 
+/// Password approved for this process's live mail session. It is reused only to
+/// reconnect the same canonical account after a dropped connection, never persisted,
+/// and discarded on explicit disconnect, account change, or credential rejection.
+nonisolated struct IMAPSessionCredential: Sendable {
+    let account: String
+    let password: String
+}
+
+nonisolated enum IMAPKeepAlive {
+    /// Below common NAT/server idle limits, so an idle session survives instead of
+    /// forcing a reconnect that may need the protected credential again.
+    static let interval: Duration = .seconds(240)
+}
+
 nonisolated enum GmailIMAPError: LocalizedError, Equatable, Sendable {
     case missingCredential
     case invalidResponse
@@ -572,6 +586,8 @@ actor GmailIMAPService: MailboxPagingProvider {
     /// every `await transport.execute` allows exactly that, so whole sequences take turns.
     private var isCommandBusy = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
+    private var sessionCredential: IMAPSessionCredential?
+    private var keepAliveTask: Task<Void, Never>?
 
     init() {
         self.transport = NetworkIMAPCommandTransport()
@@ -712,9 +728,11 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
 
+    /// Explicit sign-out: the session credential ends with the session.
     func disconnect() async {
         await acquireCommandTurn()
         defer { releaseCommandTurn() }
+        sessionCredential = nil
         await performDisconnect()
     }
 
@@ -789,52 +807,67 @@ actor GmailIMAPService: MailboxPagingProvider {
         backgroundEnabled _: Bool,
         verifyingMessageRetrieval: Bool = false
     ) async throws {
-        generationToken += 1
-        await transport.close()
-        account = nil
-        uidValidity = nil
-        uidIndex = []
-        indexValidity = nil
-        categoryLabelsByUID = [:]
-        imapCapabilities = []
-        trashMailbox = nil
-        allMailMailbox = nil
+        await performDisconnect()
+        guard let canonical = IMAPCredentialStore.canonicalAccount(email) else {
+            throw GmailIMAPError.missingCredential
+        }
+        if let cached = sessionCredential, cached.account == canonical {
+            do {
+                try await openSession(email: email, password: cached.password,
+                                      verifyingMessageRetrieval: verifyingMessageRetrieval)
+                completeSession(account: canonical, password: cached.password)
+                return
+            } catch GmailIMAPError.credentialRejected {
+                // The password may have been replaced elsewhere; only the saved
+                // credential can decide whether the account is really rejected.
+                sessionCredential = nil
+                await performDisconnect()
+            }
+        } else {
+            sessionCredential = nil
+        }
         guard let password = try IMAPCredentialStore.credential(for: email) else {
             throw GmailIMAPError.missingCredential
         }
+        try await openSession(email: email, password: password,
+                              verifyingMessageRetrieval: verifyingMessageRetrieval)
+        completeSession(account: canonical, password: password)
+    }
+
+    private func openSession(email: String, password: String, verifyingMessageRetrieval: Bool) async throws {
         try await transport.connect(username: email, password: password)
         try await requireGmailExtensions()
         _ = try await selectInbox(verifyingMessageRetrieval: verifyingMessageRetrieval)
-        account = IMAPCredentialStore.canonicalAccount(email)
+    }
+
+    private func completeSession(account canonical: String, password: String) {
+        account = canonical
+        sessionCredential = IMAPSessionCredential(account: canonical, password: password)
+        startKeepAlive()
     }
 
     private func performAuthenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        generationToken += 1
-        await transport.close()
-        account = nil
-        uidValidity = nil
-        uidIndex = []
-        indexValidity = nil
-        categoryLabelsByUID = [:]
-        imapCapabilities = []
-        trashMailbox = nil
-        allMailMailbox = nil
+        await performDisconnect()
+        sessionCredential = nil
         let normalizedPassword = appPassword.replacingOccurrences(of: " ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedPassword.isEmpty else { throw IMAPCredentialError.emptyPassword }
-        try await transport.connect(username: email, password: normalizedPassword)
-        try await requireGmailExtensions()
-        _ = try await selectInbox(verifyingMessageRetrieval: true)
+        try await openSession(email: email, password: normalizedPassword, verifyingMessageRetrieval: true)
         try IMAPCredentialStore.save(
             appPassword: normalizedPassword,
             for: email,
             backgroundEnabled: backgroundEnabled,
             clearsRejectionLatch: true
         )
-        account = IMAPCredentialStore.canonicalAccount(email)
+        guard let canonical = IMAPCredentialStore.canonicalAccount(email) else { return }
+        completeSession(account: canonical, password: normalizedPassword)
     }
 
+    /// Ends the connection only. A dropped session keeps its approved credential so
+    /// quiet sync can reconnect; explicit `disconnect()` discards it.
     private func performDisconnect() async {
+        keepAliveTask?.cancel()
+        keepAliveTask = nil
         generationToken += 1
         await transport.close()
         account = nil
@@ -845,6 +878,34 @@ actor GmailIMAPService: MailboxPagingProvider {
         imapCapabilities = []
         trashMailbox = nil
         allMailMailbox = nil
+    }
+
+    private func startKeepAlive() {
+        keepAliveTask?.cancel()
+        let generation = generationToken
+        keepAliveTask = Task { [weak self] in
+            while true {
+                do { try await Task.sleep(for: IMAPKeepAlive.interval) } catch { return }
+                guard let self, await self.sendKeepAlive(generation: generation) else { return }
+            }
+        }
+    }
+
+    /// Returns false once this session generation ended. Busy sessions already
+    /// carry traffic, so the probe never queues behind or delays real commands.
+    private func sendKeepAlive(generation: Int) async -> Bool {
+        guard generation == generationToken, account != nil else { return false }
+        guard !isCommandBusy else { return true }
+        await acquireCommandTurn()
+        defer { releaseCommandTurn() }
+        guard generation == generationToken, account != nil else { return false }
+        do {
+            _ = try await transport.execute("NOOP")
+            return true
+        } catch {
+            await performDisconnect()
+            return false
+        }
     }
 
     /// `X-GM-MSGID`, `X-GM-THRID`, and `X-GM-RAW` all depend on this capability. Failing

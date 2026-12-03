@@ -1,4 +1,6 @@
 import Foundation
+import LocalAuthentication
+import Security
 import SwiftData
 import Testing
 @testable import todo
@@ -29,6 +31,72 @@ struct OutlookIMAPServiceTests {
             "* OK [UIDVALIDITY 100] selected",
             "A0001 OK SELECT completed"
         ])
+    }
+
+    @Test("an approved Outlook session reconnects quietly; only a permanent rejection drops it")
+    func approvedSessionReconnectsWithoutRepeatedApproval() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            let account = "session-\(UUID().uuidString.lowercased())@outlook.com"
+            let credentialDefaults = UserDefaults.standard
+            let pointerKey = OutlookIMAPCredentialStore.activeSlotKey(for: account)
+            let priorPointer = credentialDefaults.object(forKey: pointerKey)
+            defer {
+                if let priorPointer { credentialDefaults.set(priorPointer, forKey: pointerKey) }
+                else { credentialDefaults.removeObject(forKey: pointerKey) }
+            }
+            credentialDefaults.set("a", forKey: pointerKey)
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 0)
+            let service = OutlookIMAPService(transport: transport)
+            var reads = 0
+            func quietReconnect() async throws {
+                try await KeychainStore.withoutAuthenticationUI {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+            func approvedReconnect() async throws {
+                try await KeychainStore.withApprovedAuthentication(purpose: "Restore the fixture mail connection.") {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+
+            try await KeychainStore.withSecurityOperationForTesting({ _, query, _ in
+                reads += 1
+                let context = query[kSecUseAuthenticationContext as String] as? LAContext
+                guard context?.interactionNotAllowed == false else { return (errSecInteractionNotAllowed, nil) }
+                return (errSecSuccess, Data("fixture-app-password".utf8) as NSData)
+            }) {
+                try await approvedReconnect()
+                #expect(reads == 1)
+
+                await transport.close()
+                try await quietReconnect()
+                #expect(reads == 1)
+                #expect(await service.authenticatedAccount == account)
+
+                // A transient login refusal keeps the approved credential.
+                await transport.close()
+                transport.addRoute(matching: "LOGIN", response: ["A0001 NO [UNAVAILABLE] Try again later"], once: true)
+                await #expect(throws: OutlookIMAPError.authenticationFailed) { try await quietReconnect() }
+                #expect(reads == 1)
+                try await quietReconnect()
+                #expect(reads == 1)
+
+                // A permanent rejection defers to the protected saved credential.
+                await transport.close()
+                transport.addRoute(matching: "LOGIN", response: ["A0001 NO [AUTHENTICATIONFAILED] Invalid credentials"], once: true)
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 2)
+
+                // Explicit sign-out discards the approved session credential.
+                try await approvedReconnect()
+                #expect(reads == 3)
+                await service.disconnect()
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 4)
+            }
+        }
     }
 
     @Test("connection verification fails closed and preserves the saved password", arguments: ["denied", "disconnected", "missingHeaders", "missingIdentity"], [false, true])

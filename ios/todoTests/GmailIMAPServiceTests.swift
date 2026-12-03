@@ -158,6 +158,67 @@ struct GmailIMAPServiceTests {
         }
     }
 
+    @Test("an approved mail session reconnects quietly until explicit disconnect or rejection")
+    func approvedSessionReconnectsWithoutRepeatedApproval() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            let account = "session-\(UUID().uuidString.lowercased())@example.com"
+            let credentialDefaults = UserDefaults.standard
+            let pointerKey = IMAPCredentialStore.activeSlotKey(for: account)
+            let priorPointer = credentialDefaults.object(forKey: pointerKey)
+            defer {
+                if let priorPointer { credentialDefaults.set(priorPointer, forKey: pointerKey) }
+                else { credentialDefaults.removeObject(forKey: pointerKey) }
+            }
+            credentialDefaults.set("a", forKey: pointerKey)
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 0)
+            let service = GmailIMAPService(transport: transport)
+            var reads = 0
+            func quietReconnect() async throws {
+                try await KeychainStore.withoutAuthenticationUI {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+            func approvedReconnect() async throws {
+                try await KeychainStore.withApprovedAuthentication(purpose: "Restore the fixture mail connection.") {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+
+            try await KeychainStore.withSecurityOperationForTesting({ _, query, _ in
+                reads += 1
+                let context = query[kSecUseAuthenticationContext as String] as? LAContext
+                guard context?.interactionNotAllowed == false else { return (errSecInteractionNotAllowed, nil) }
+                return (errSecSuccess, Data("fixture-app-password".utf8) as NSData)
+            }) {
+                try await approvedReconnect()
+                #expect(reads == 1)
+
+                // A dropped connection reconnects without another protected read.
+                await transport.close()
+                #expect(await service.authenticatedAccount == nil)
+                try await quietReconnect()
+                #expect(reads == 1)
+                #expect(await service.authenticatedAccount == account)
+
+                // A rejected session password defers to the protected saved credential.
+                await transport.close()
+                transport.addRoute(matching: "LOGIN", response: ["A0001 NO [AUTHENTICATIONFAILED] Invalid credentials"], once: true)
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 2)
+                #expect(await service.authenticatedAccount == nil)
+
+                // Explicit sign-out discards the approved session credential.
+                try await approvedReconnect()
+                #expect(reads == 3)
+                await service.disconnect()
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 4)
+            }
+        }
+    }
+
     @Test("mail approval stays hidden until the user opens the request")
     func mailApprovalRequiresExplicitPresentation() throws {
         let suiteName = "MailApprovalPresentationTests.\(UUID().uuidString)"
