@@ -338,7 +338,8 @@ struct MeetingDetailView: View {
 
     private var canRetryAppleTranscript: Bool {
         meeting.audioManifest != nil && meeting.importedAudioFileName == nil
-            && !meeting.automaticLanguageDetection && meeting.status != .transcriptFinalizationFailed
+            && !meeting.automaticLanguageDetection
+            && (meeting.status != .transcriptFinalizationFailed || meeting.asrSource == .savedAudio)
             && appleTranscriptionAvailable
     }
 
@@ -354,7 +355,9 @@ struct MeetingDetailView: View {
 
     private func refreshLanguageChoices() async {
         let installed = await MeetingWhisperModelStore.shared.isInstalled()
-        let apple = meeting.importedAudioFileName == nil && meeting.status != .transcriptFinalizationFailed
+        let canUseAppleForSavedAudio = meeting.asrSource == .savedAudio && !meeting.automaticLanguageDetection
+        let apple = meeting.importedAudioFileName == nil
+            && (meeting.status != .transcriptFinalizationFailed || canUseAppleForSavedAudio)
             ? await MeetingTranscriptionLanguages.apple() : []
         guard !Task.isCancelled else { return }
         offlineModelInstalled = installed
@@ -408,8 +411,28 @@ struct MeetingDetailView: View {
                 }
                 .disabled(isReprocessing)
             } else if meeting.automaticLanguageDetection || meeting.asrSource == .savedAudio {
-                Text(MeetingLanguageCopy.text("meeting.languages.savedAudio", "Original audio saved · awaiting Whisper transcription"))
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(MeetingLanguageCopy.text(
+                    "meeting.languages.savedAudioRetry",
+                    "Saved audio is safe. Retry Apple transcription if available or use Whisper."
+                ))
+                .font(.caption).foregroundStyle(.secondary)
+                if !meeting.automaticLanguageDetection,
+                   meeting.asrSource == .savedAudio, canRetryAppleTranscript {
+                    Button {
+                        retryTranscript(manifest: manifest)
+                    } label: {
+                        if isRetryingTranscript {
+                            ProgressView(MeetingLanguageCopy.text(
+                                "meeting.languages.retryApple", "Retrying Apple transcription"
+                            ))
+                        } else {
+                            Label(MeetingLanguageCopy.text(
+                                "meeting.languages.retryApple", "Retry Apple transcription"
+                            ), systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isReprocessing)
+                }
             } else {
                 Text(AppLanguage.localized("meeting.offlineTranscription.importedReady", defaultValue: "The imported audio is saved. Use offline transcription to create its transcript.", language: .current, comment: "Imported audio is ready for offline transcription."))
                     .font(.caption).foregroundStyle(.secondary)
@@ -421,7 +444,7 @@ struct MeetingDetailView: View {
             .accessibilityIdentifier("meeting.offlineTranscription.failedFinalization")
             .disabled(isReprocessing || !offlineModelInstalled)
             }
-            if !offlineModelInstalled {
+            if !offlineModelInstalled && !canRetryAppleTranscript {
                 Text(AppLanguage.localized("meeting.offlineTranscription.installRequired", defaultValue: "Install the Whisper model in Settings → Meeting to use offline transcription.", language: .current, comment: "Offline transcription requires installing its model."))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -477,8 +500,8 @@ struct MeetingDetailView: View {
 
 
     private struct TranscriptTurnGroup: Identifiable {
-        let segments: [MeetingSegment]
-        let presentation: MeetingSpeakerContinuity.Presentation
+        var segments: [MeetingSegment]
+        var presentation: MeetingSpeakerContinuity.Presentation
         var id: String { segments[0].id }
         var startMs: Int64 { segments[0].startMs }
         var endMs: Int64 { segments.last?.endMs ?? segments[0].endMs }
@@ -499,17 +522,18 @@ struct MeetingDetailView: View {
             let rowID = MeetingConversationTimeline.Row.ID(trackID: meeting.meetingID, localID: segment.stableLineageID)
             let presentation = speakerDisplay.continuity[rowID]
                 ?? MeetingSpeakerContinuity.Presentation(speakerIDs: segment.speakerIDs, isInherited: false, startsTurn: true, kind: .speaker)
-            if presentation.startsTurn || groups.isEmpty {
+            if presentation.startsTurn || groups.isEmpty || groups[groups.count - 1].segments.count >= 32 {
                 groups.append(TranscriptTurnGroup(segments: [segment], presentation: presentation))
             } else {
-                let last = groups.removeLast()
-                let updatedPresentation = MeetingSpeakerContinuity.Presentation(
+                let lastIndex = groups.count - 1
+                let last = groups[lastIndex]
+                groups[lastIndex].presentation = MeetingSpeakerContinuity.Presentation(
                     speakerIDs: last.presentation.speakerIDs,
                     isInherited: last.presentation.isInherited && presentation.isInherited,
                     startsTurn: true,
                     kind: last.presentation.kind
                 )
-                groups.append(TranscriptTurnGroup(segments: last.segments + [segment], presentation: updatedPresentation))
+                groups[lastIndex].segments.append(segment)
             }
         }
         return groups

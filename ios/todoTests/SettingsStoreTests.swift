@@ -94,6 +94,26 @@ struct SettingsStoreTests {
         }
     }
 
+    @Test("live transcription defaults off and preserves explicit opt-in")
+    func liveTranscriptionDefaultsOff() async {
+        await AIProviderTestIsolation.shared.withLock {
+            let defaults = UserDefaults.standard
+            let key = SettingsStore.meetingLiveTranscriptionKey
+            let original = defaults.object(forKey: key)
+            defer {
+                if let original { defaults.set(original, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+            defaults.removeObject(forKey: key)
+            let settings = SettingsStore.shared
+            #expect(!settings.meetingLiveTranscriptionEnabled)
+            settings.meetingLiveTranscriptionEnabled = true
+            #expect(settings.meetingLiveTranscriptionEnabled)
+            settings.meetingLiveTranscriptionEnabled = false
+            #expect(defaults.object(forKey: key) as? Bool == false)
+        }
+    }
+
     @Test("beta audio preferences default independently and retain explicit choices")
     func betaAudioPreferencesRetainChoices() async {
         await AIProviderTestIsolation.shared.withLock {

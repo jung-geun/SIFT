@@ -37,7 +37,7 @@ struct MeetingView: View {
     @State private var showingConsentWithdrawal = false
     @State private var helpTopic: MeetingHelpTopic?
     @StateObject private var processingReporter = MeetingProcessingReporter()
-    @ScaledMetric(relativeTo: .body) private var liveTranscriptViewportHeight = 220
+    @State private var processingOfflineTranscription = false
     @State private var diagnosticErrorSnapshot: MeetingDiagnosticErrorSnapshot?
     @State private var showingAudioImport = false
     @State private var importingMeetingID: String?
@@ -141,23 +141,27 @@ struct MeetingView: View {
                 .listRowBackground(AppTheme.surface)
 
                 Section {
-
+                    if showsSourceControlsBeforeRecording {
+                        liveTranscriptionChoice
+                    }
                     captureControls
                     if coordinator.status == .recording || coordinator.status == .paused {
-                        ForEach(coordinator.liveTracks) { track in
-                            if let warning = track.liveTranscriptionWarning {
-                                Label {
-                                    VStack(alignment: .leading, spacing: AppTheme.Spacing.compact) {
-                                        Text(track.conversationSourceLabel).font(.caption.weight(.semibold))
-                                        Text(warning).font(.callout)
+                        MeetingLiveFeedReader(feed: coordinator.liveFeed) { tracks in
+                            ForEach(tracks) { track in
+                                if let warning = track.liveTranscriptionWarning {
+                                    Label {
+                                        VStack(alignment: .leading, spacing: AppTheme.Spacing.compact) {
+                                            Text(track.conversationSourceLabel).font(.caption.weight(.semibold))
+                                            Text(warning).font(.callout)
+                                        }
+                                    } icon: {
+                                        Image(systemName: "exclamationmark.triangle")
                                     }
-                                } icon: {
-                                    Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(AppTheme.warning)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityIdentifier("meeting.capture.transcriptionWarning.\(track.meetingID)")
                                 }
-                                .foregroundStyle(AppTheme.warning)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityElement(children: .combine)
-                                .accessibilityIdentifier("meeting.capture.transcriptionWarning.\(track.meetingID)")
                             }
                         }
                     }
@@ -203,7 +207,7 @@ struct MeetingView: View {
                         MeetingProcessingStatusView(
                             phase: processingReporter.phase,
                             showsTranscription: processingReporter.includesTranscription,
-                            offlineTranscription: recordingLanguages?.automatic == true || settings.meetingAdvancedTranscriptionEnabled,
+                            offlineTranscription: processingOfflineTranscription,
                             transcriptionProgress: processingReporter.transcriptionProgress
                         )
                     }
@@ -255,19 +259,19 @@ struct MeetingView: View {
                             Circle().fill(AppTheme.destructive).frame(width: 10, height: 10)
                             Text(copy("meeting.transcript.temporary", fallback: "임시 전사"))
                             Spacer()
-                            Text(duration(coordinator.elapsedMediaMs)).monospacedDigit()
+                            MeetingRecordingElapsedText(meter: coordinator.meter)
                         }
-                        if let activity = coordinator.recordingActivity {
-                            MeetingRecordingWaveformPanel(snapshot: activity)
-                        }
+                        MeetingRecordingMeterPanel(meter: coordinator.meter)
                         Text(copy("meeting.audioTrack.independentCapture", fallback: AppLanguage.current == .english
                             ? "Sources are saved and processed separately. App or screen audio can still contain several participants; speaker IDs belong only to their track."
                             : "소스별로 원음과 전사·화자를 따로 저장합니다. 앱·화면 오디오 안에는 여러 참가자의 소리가 섞일 수 있으며 화자 ID는 해당 트랙 안에서만 사용합니다."))
                             .font(.caption).foregroundStyle(.secondary)
-                        ForEach(coordinator.liveTracks) { track in
-                            liveTrackStatus(track)
+                        MeetingLiveFeedReader(feed: coordinator.liveFeed) { tracks in
+                            ForEach(tracks) { track in
+                                liveTrackStatus(track)
+                            }
                         }
-                        liveConversationTranscript
+                        MeetingLiveConversationTranscript(feed: coordinator.liveFeed)
                     }
                 }
                 if coordinator.status == .recording || coordinator.status == .paused {
@@ -453,7 +457,7 @@ struct MeetingView: View {
             }
         }
         #if targetEnvironment(macCatalyst)
-        .background(MeetingRecordingMacSceneAnchor(sessionID: coordinator.recordingActivity?.sessionID))
+        .background(MeetingRecordingMacSceneAnchor(sessionID: coordinator.recordingSessionID))
         .modifier(MeetingDetectionIntentHandler { intent in
             guard showsSourceControlsBeforeRecording, pendingStartTask == nil else { return }
             microphoneRequested = true
@@ -550,15 +554,7 @@ struct MeetingView: View {
                         .foregroundStyle(AppTheme.accent)
                         .frame(width: 24)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(meeting.result?.title.isEmpty == false ? meeting.result!.title
-                             : (meeting.importedAudioFileName ?? copy("meeting.title.untitled", fallback: "회의")))
-                            .font(.body.weight(.medium))
-                        Text(meeting.updatedAt, format: .dateTime.year().month().day().hour().minute())
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.secondaryText)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    MeetingHistoryRowLabel(meeting: meeting)
                 }
             }
             .accessibilityIdentifier("meeting.row.\(meeting.meetingID)")
@@ -680,7 +676,7 @@ struct MeetingView: View {
             HStack {
                 Text(track.conversationSourceLabel).font(.headline)
                 Spacer()
-                Text(duration(track.recordedAudioSamples * 1_000 / MeetingMediaTimeline.sampleRate))
+                Text(Self.duration(track.recordedAudioSamples * 1_000 / MeetingMediaTimeline.sampleRate))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             .accessibilityIdentifier("meeting.audioTrack.live.\(track.meetingID)")
@@ -707,60 +703,6 @@ struct MeetingView: View {
                 Text(copy("meeting.audioTrack.waitingForTranscript", fallback: AppLanguage.current == .english
                     ? "Waiting for speech from this source" : "이 소스의 음성 전사 대기 중"))
                     .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var liveConversationTranscript: some View {
-        let timeline = MeetingConversationTimeline.live(coordinator.liveTracks)
-        let tracks = Dictionary(uniqueKeysWithValues: coordinator.liveTracks.map { ($0.meetingID, $0) })
-        let profiles = tracks.mapValues { MeetingSpeakerLabelFormatter.liveProfiles($0.liveSpeakerOrdinals) }
-        let turns = MeetingConversationTimeline.groupTurns(timeline.rows, presentation: timeline.speakerPresentation)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
-                        let sourceChanged = index == 0 || turns[index - 1].id.trackID != turn.id.trackID
-                        let speakerLabel = MeetingSpeakerLabelFormatter.label(
-                            for: turn.presentation.speakerIDs,
-                            profiles: profiles[turn.id.trackID] ?? [:], state: .provisional,
-                            kind: turn.presentation.kind)
-                        VStack(alignment: .leading, spacing: 4) {
-                            if sourceChanged {
-                                Text(tracks[turn.id.trackID]?.conversationSourceLabel ?? "")
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                            }
-                            Text(speakerLabel)
-                                .font(.caption).foregroundStyle(AppTheme.secondaryText)
-                            HStack(alignment: .firstTextBaseline, spacing: AppTheme.Spacing.compact) {
-                                Text(turn.text).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                if let sample = turn.startSample {
-                                    Text(duration(sample * 1_000 / MeetingMediaTimeline.sampleRate))
-                                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                            }
-                        }
-                        .padding(.top, index == 0 ? 2 : AppTheme.Spacing.item)
-                        .padding(.bottom, 2)
-                        .id(turn.id)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityValue(MeetingSpeakerLabelFormatter.accessibilityValue(
-                            speakerLabel: speakerLabel, source: tracks[turn.id.trackID]?.conversationSourceLabel,
-                            inherited: turn.presentation.isInherited))
-                        .accessibilityIdentifier("meeting.liveTranscript.\(turn.id.trackID).\(turn.id.localID)")
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: liveTranscriptViewportHeight)
-            .clipped()
-            .accessibilityIdentifier("meeting.conversation.live")
-            .onChange(of: timeline.rows.last) { _, row in
-                if let row, let turn = turns.last(where: { $0.rows.contains(where: { $0.id == row.id }) }) {
-                    proxy.scrollTo(turn.id, anchor: .bottom)
-                }
             }
         }
     }
@@ -805,6 +747,31 @@ struct MeetingView: View {
             Toggle(localizedTitle, isOn: isOn)
                 .labelsHidden()
                 .disabled(isDisabled)
+        }
+    }
+
+    /// Chosen per recording on the start card; the last choice is remembered as
+    /// the default for the next meeting. Automatic detection and languages Apple
+    /// cannot transcribe live always defer to saved-audio transcription.
+    @ViewBuilder private var liveTranscriptionChoice: some View {
+        let available = !automaticLanguageDetection
+            && appleLanguages.contains { $0.isEquivalent(to: languageTag) }
+        VStack(alignment: .leading, spacing: AppTheme.Spacing.compact) {
+            Toggle(copy("meeting.liveTranscription.toggle",
+                        fallback: AppLanguage.current == .english ? "Live transcription" : "실시간 전사"),
+                   isOn: Binding(
+                    get: { settings.meetingLiveTranscriptionEnabled && available },
+                    set: { settings.meetingLiveTranscriptionEnabled = $0 }
+                   ))
+                .disabled(!available || sourceChangeInProgress || finalizingCaptureID != nil)
+                .accessibilityIdentifier("meeting.liveTranscription.toggle")
+            Text(copy("meeting.liveTranscription.description",
+                      fallback: AppLanguage.current == .english
+                        ? "When off, recording skips live transcription and automatically transcribes and processes saved audio after Stop."
+                        : "끄면 녹음 중 실시간 전사를 건너뛰고, 녹음 종료 후 저장된 음성을 자동 전사·정리합니다."))
+                .font(.caption)
+                .foregroundStyle(AppTheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1009,14 +976,14 @@ struct MeetingView: View {
             HStack {
                 Text(copy("meeting.source.microphone.level", fallback: AppLanguage.current == .english ? "Microphone level" : "마이크 입력 레벨"))
                     .font(.caption)
-                ProgressView(value: min(1, sqrt(coordinator.microphoneRMS)))
+                MeetingRecordingLevelBar(meter: coordinator.meter, source: .microphone)
                     .accessibilityIdentifier("meeting.source.microphone.level")
             }
             if appAudioAvailable {
                 HStack {
                     Text(copy("meeting.source.app.level", fallback: AppLanguage.current == .english ? "App audio level" : "앱 오디오 입력 레벨"))
                         .font(.caption)
-                    ProgressView(value: min(1, sqrt(coordinator.appAudioRMS)))
+                    MeetingRecordingLevelBar(meter: coordinator.meter, source: .appAudio)
                         .accessibilityIdentifier("meeting.source.app.level")
                 }
             }
@@ -1120,14 +1087,17 @@ struct MeetingView: View {
                     : await MeetingTranscriptionLanguages.supportsApple(chosenLanguages.source)
                 let offlineInstalled = await MeetingWhisperModelStore.shared.isInstalled()
                 let offlineEnabled = settings.meetingAdvancedTranscriptionEnabled && offlineInstalled
-                let deferred = chosenLanguages.automatic || (!appleSupported && offlineEnabled)
+                let deferred = chosenLanguages.automatic || !settings.meetingLiveTranscriptionEnabled
+                    || (!appleSupported && offlineEnabled)
                 if chosenLanguages.automatic {
                     guard offlineEnabled else {
                         coordinator.reportFailure(MeetingLanguageCopy.automaticRequiresWhisper)
                         throw CancellationError()
                     }
                 } else {
-                    guard appleSupported || deferred else { throw MeetingTranscriptionError.unsupportedLocale(chosenLanguages.source) }
+                    guard appleSupported || offlineEnabled else {
+                        throw MeetingTranscriptionError.unsupportedLocale(chosenLanguages.source)
+                    }
                 }
                 try Task.checkCancellation()
                 try await coordinator.start(
@@ -1236,7 +1206,6 @@ struct MeetingView: View {
             guard isCurrent(record), let expectedData = bases[record.meetingID] else { continue }
             if deferred || automatic {
                 guard record.resultData == expectedData else { continue }
-                clearCaptureRecovery(meetingID: record.meetingID)
                 processable.append(record)
                 continue
             }
@@ -1264,25 +1233,56 @@ struct MeetingView: View {
         if automatic {
             offlineRequested = true
         } else {
-            offlineRequested = (deferred || settings.meetingAdvancedTranscriptionEnabled)
+            offlineRequested = settings.meetingAdvancedTranscriptionEnabled
                 ? await MeetingWhisperModelStore.shared.isInstalled() : false
         }
-        // Inference remains bounded: one saved-audio ASR/final-speaker/AI pass at
-        // a time, after every live child has released its reservation.
+        processingOfflineTranscription = offlineRequested
+        // Run one saved-audio pass at a time after capture releases its resources.
         for record in processable {
             guard !Task.isCancelled else { break }
-            guard isCurrent(record), record.persistenceSnapshot() == queuedBases[record.meetingID] else { continue }
+            guard let queuedSource = queuedBases[record.meetingID],
+                  isCurrent(record), record.persistenceSnapshot() == queuedSource else { continue }
+            var expectedSource = queuedSource
+            let hadSavedAudioBase = record.asrSource == .savedAudio
             if offlineRequested {
                 do {
                     let outcome = try await MeetingOfflineTranscriptionOrchestrator().run(
-                        record: record, context: modelContext, expectedSource: queuedBases[record.meetingID],
+                        record: record, context: modelContext, expectedSource: expectedSource,
                         reporter: processingReporter)
                     processingReporter.set(.idle)
                     guard outcome == .committed else { continue }
+                    if hadSavedAudioBase { clearCaptureRecovery(meetingID: record.meetingID) }
                 } catch {
                     processingReporter.reset()
                     if Task.isCancelled || error is CancellationError { break }
                     coordinator.reportFailure(error, message: offlineFailureMessage(for: record))
+                    if !hadSavedAudioBase || automatic {
+                        clearCaptureRecovery(meetingID: record.meetingID)
+                    }
+                    if hadSavedAudioBase, record.status == .transcriptFinalizationFailed {
+                        let latestSource = record.persistenceSnapshot()
+                        if latestSource.resultData == expectedSource.resultData,
+                           latestSource.manifestData == expectedSource.manifestData {
+                            expectedSource = latestSource
+                        }
+                    }
+                }
+            }
+            if !automatic, record.asrSource == .savedAudio,
+               record.status == .transcriptFinalizationFailed {
+                do {
+                    guard try await retranscribeSavedAudioWithApple(record, expectedSource: expectedSource) else {
+                        refreshTrackGroup(parent)
+                        continue
+                    }
+                    clearCaptureRecovery(meetingID: record.meetingID)
+                } catch {
+                    processingReporter.reset()
+                    if Task.isCancelled || error is CancellationError { break }
+                    coordinator.reportFailure(error)
+                    clearCaptureRecovery(meetingID: record.meetingID)
+                    refreshTrackGroup(parent)
+                    continue
                 }
             }
             guard !Task.isCancelled, isCurrent(record), record.status == .ready else {
@@ -1322,6 +1322,17 @@ struct MeetingView: View {
             ? "Offline transcription failed. The audio is saved, but a complete transcript is not available yet. Retry from the meeting menu."
             : "오프라인 전사에 실패했습니다. 음성은 저장되어 있지만 완성된 전사는 아직 없습니다. 회의 메뉴에서 전사를 다시 시도하세요.")
     }
+    private func retranscribeSavedAudioWithApple(
+        _ record: MeetingRecord,
+        expectedSource: MeetingRecord.PersistenceSnapshot
+    ) async throws -> Bool {
+        processingOfflineTranscription = false
+        return try await MeetingTranscriptRetryService().retranscribeAndCommit(
+            record: record, context: modelContext, expectedSource: expectedSource,
+            reporter: processingReporter
+        )
+    }
+
 
     private func clearCaptureRecovery(meetingID: String) {
         do {
@@ -1424,14 +1435,25 @@ struct MeetingView: View {
             do {
                 let descriptor = FetchDescriptor<MeetingRecord>(predicate: #Predicate { $0.meetingID == id })
                 guard let record = try modelContext.fetch(descriptor).first,
-                      offlineRequested || record.automaticLanguageDetection,
                       record.status == .transcriptFinalizationFailed,
-                      record.persistenceSnapshot() == queuedRecoveryBases[id] else { continue }
-                let outcome = try await MeetingOfflineTranscriptionOrchestrator().run(
-                    record: record, context: modelContext, expectedSource: queuedRecoveryBases[id],
-                    reporter: processingReporter)
+                      let expectedSource = queuedRecoveryBases[id],
+                      record.persistenceSnapshot() == expectedSource else { continue }
+                let useOffline = offlineRequested || record.automaticLanguageDetection
+                processingOfflineTranscription = useOffline
+                let committed: Bool
+                if useOffline {
+                    let outcome = try await MeetingOfflineTranscriptionOrchestrator().run(
+                        record: record, context: modelContext, expectedSource: expectedSource,
+                        reporter: processingReporter)
+                    committed = outcome == .committed
+                } else if record.asrSource == .savedAudio {
+                    committed = try await retranscribeSavedAudioWithApple(record, expectedSource: expectedSource)
+                } else {
+                    continue
+                }
                 processingReporter.set(.idle)
-                guard outcome == .committed else { continue }
+                guard committed else { continue }
+                clearCaptureRecovery(meetingID: record.meetingID)
                 try MeetingAudioTrackStore.refreshParent(of: record, in: modelContext)
                 await processCapturedTrack(record, captureEnabledAtStart: settings.effectiveMeetingDiarizationEnabled)
                 try MeetingAudioTrackStore.refreshParent(of: record, in: modelContext)
@@ -1439,6 +1461,7 @@ struct MeetingView: View {
                 processingReporter.reset()
                 if Task.isCancelled || error is CancellationError { break }
                 coordinator.reportFailure(copy("meeting.error.recoverySave", fallback: "복구한 회의 저장에 실패했습니다. 저장 재시도"))
+                clearCaptureRecovery(meetingID: id)
             }
         }
         if !scan.unreadableMarkerNames.isEmpty {
@@ -1505,8 +1528,109 @@ struct MeetingView: View {
         }
     }
 
-    private func duration(_ milliseconds: Int64) -> String {
+    fileprivate static func duration(_ milliseconds: Int64) -> String {
         String(format: "%02lld:%02lld", milliseconds / 60_000, (milliseconds / 1_000) % 60)
+    }
+}
+
+private struct MeetingLiveTranscriptTurnRow: View, Equatable {
+    let turn: MeetingLiveTranscriptTurnDisplay
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let source = turn.sourceLabel {
+                Text(source).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+            }
+            Text(turn.speakerLabel)
+                .font(.caption).foregroundStyle(AppTheme.secondaryText)
+            HStack(alignment: .firstTextBaseline, spacing: AppTheme.Spacing.compact) {
+                Text(turn.text).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let time = turn.time {
+                    Text(time)
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(.top, turn.isFirst ? 2 : AppTheme.Spacing.item)
+        .padding(.bottom, 2)
+        .id(turn.id)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(turn.accessibilityValue)
+        .accessibilityIdentifier("meeting.liveTranscript.\(turn.id.trackID).\(turn.id.localID)")
+    }
+}
+
+/// Re-renders only its own content when live tracks change, so the parent
+/// meeting screen (settings, history rows and their actions) is not rebuilt
+/// for every transcription result or progress tick.
+private struct MeetingLiveFeedReader<Content: View>: View {
+    @ObservedObject var feed: MeetingLiveTracksFeed
+    @ViewBuilder let content: ([MeetingLiveCaptureTrack]) -> Content
+
+    var body: some View { content(feed.tracks) }
+}
+
+/// Owns the live conversation projection and scroll-follow state. Updating it
+/// invalidates this view only, never the parent meeting screen.
+private struct MeetingLiveConversationTranscript: View {
+    @ObservedObject var feed: MeetingLiveTracksFeed
+    /// Owned for the view's lifetime; keeps merged rows between updates.
+    @State private var projector = MeetingLiveConversationProjector()
+    @State private var turns = [MeetingLiveTranscriptTurnDisplay]()
+    @State private var refreshTask: Task<Void, Never>?
+    @State private var followsLiveTranscript = true
+    @State private var isUserScrolling = false
+    @ScaledMetric(relativeTo: .body) private var viewportHeight = 220
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    // Stable turn identity plus equatable value inputs: a new result
+                    // re-renders only the turn it changed, not every turn on screen.
+                    ForEach(turns) { turn in
+                        MeetingLiveTranscriptTurnRow(turn: turn).equatable()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: viewportHeight)
+            .clipped()
+            .accessibilityIdentifier("meeting.conversation.live")
+            .onScrollPhaseChange { _, phase in
+                isUserScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentSize.height - geometry.visibleRect.maxY <= 40
+            } action: { _, isAtBottom in
+                if isUserScrolling { followsLiveTranscript = isAtBottom }
+            }
+            .onChange(of: turns.last) { _, turn in
+                guard followsLiveTranscript, let turn else { return }
+                proxy.scrollTo(turn.id, anchor: .bottom)
+            }
+        }
+        .onAppear { scheduleProjection() }
+        .onReceive(feed.$tracks) { _ in scheduleProjection() }
+        .onDisappear {
+            refreshTask?.cancel()
+            refreshTask = nil
+        }
+    }
+
+    private func scheduleProjection() {
+        guard refreshTask == nil else { return }
+        refreshTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(100)) }
+            catch {
+                refreshTask = nil
+                return
+            }
+            if projector.update(feed.tracks) { turns = projector.displays }
+            refreshTask = nil
+        }
     }
 }
 
@@ -1543,5 +1667,54 @@ private enum MeetingHelpTopic: Identifiable {
             key = "meeting.help.autoRefine.message"; fallback = "녹음 완료·재전사 후 온디바이스 AI(Apple Intelligence)로 전사의 오인식·오탈자를 자동 교정해 요약 품질을 높입니다. 끄면 원문을 그대로 요약합니다."
         }
         return AppLanguage.localized(key, defaultValue: fallback, language: .current, comment: "Meeting setting help message.")
+    }
+}
+
+/// Re-renders only when the meeting's own stored values change, so the parent screen's
+/// recording updates do not re-decode every visible transcript just to read its title.
+private struct MeetingHistoryRowLabel: View {
+    let meeting: MeetingRecord
+
+    var body: some View {
+        let title = meeting.result?.title ?? ""
+        VStack(alignment: .leading, spacing: 4) {
+            Text(!title.isEmpty ? title : (meeting.importedAudioFileName ?? AppLanguage.localized(
+                "meeting.title.untitled", defaultValue: "회의", language: .current, comment: "Meeting user-facing copy.")))
+                .font(.body.weight(.medium))
+            Text(meeting.updatedAt, format: .dateTime.year().month().day().hour().minute())
+                .font(.caption)
+                .foregroundStyle(AppTheme.secondaryText)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Observes the 10 Hz recording meter so only these leaves re-render on each tick.
+private struct MeetingRecordingElapsedText: View {
+    @ObservedObject var meter: MeetingRecordingMeter
+
+    var body: some View {
+        Text(MeetingView.duration(meter.elapsedMediaMs))
+            .monospacedDigit()
+    }
+}
+
+private struct MeetingRecordingMeterPanel: View {
+    @ObservedObject var meter: MeetingRecordingMeter
+
+    var body: some View {
+        if let activity = meter.activity {
+            MeetingRecordingWaveformPanel(snapshot: activity)
+        }
+    }
+}
+
+private struct MeetingRecordingLevelBar: View {
+    enum Source { case microphone, appAudio }
+    @ObservedObject var meter: MeetingRecordingMeter
+    let source: Source
+
+    var body: some View {
+        ProgressView(value: min(1, sqrt(source == .microphone ? meter.microphoneRMS : meter.appAudioRMS)))
     }
 }

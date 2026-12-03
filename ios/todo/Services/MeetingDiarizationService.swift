@@ -829,6 +829,10 @@ nonisolated struct MeetingLiveSpeakerTimeline: Sendable, Equatable {
     private(set) var openIntervals: [MeetingSpeakerInterval] = []
     private(set) var coveredThroughSample: Int64 = 0
     private(set) var ordinals: [String: Int] = [:]
+    private(set) var revision: UInt64 = 0
+    /// Earliest sample whose speaker evidence the latest `apply` may have changed:
+    /// closed intervals only append and open intervals are replaced wholesale.
+    private(set) var lastChangeStartSample: Int64?
 
     init(meetingID: String, sessionID: UUID) {
         self.meetingID = meetingID
@@ -840,6 +844,8 @@ nonisolated struct MeetingLiveSpeakerTimeline: Sendable, Equatable {
     /// Late updates from another session are rejected.
     mutating func apply(_ update: MeetingDiarizationUpdate) -> Bool {
         guard update.sessionID == sessionID else { return false }
+        lastChangeStartSample = (openIntervals + update.closedIntervals + update.openIntervals)
+            .map(\.startSample).min()
         intervals.append(contentsOf: update.closedIntervals)
         openIntervals = update.openIntervals
         coveredThroughSample = max(coveredThroughSample, update.coveredThroughSample)
@@ -847,6 +853,7 @@ nonisolated struct MeetingLiveSpeakerTimeline: Sendable, Equatable {
         where ordinals[id] == nil && ordinals.count < 8 {
             ordinals[id] = ordinals.count + 1
         }
+        revision &+= 1
         return true
     }
 }

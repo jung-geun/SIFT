@@ -62791,6 +62791,88 @@
         }
       }
     },
+    "meeting.languages.retryApple" : {
+      "comment" : "Retries on-device Apple transcription from saved meeting audio.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Apple-Transkription erneut versuchen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Retry Apple transcription" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Reintentar transcripción de Apple" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Réessayer la transcription Apple" } },
+        "it" : { "stringUnit" : { "state" : "translated", "value" : "Riprova la trascrizione Apple" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "Appleの文字起こしを再試行" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "Apple 전사 다시 시도" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重试 Apple 转写" } }
+      }
+    },
+    "meeting.languages.savedAudioDeferred" : {
+      "comment" : "Notice that saved meeting audio will be transcribed after recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeichertes Audio wird nach dem Beenden der Aufnahme transkribiert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved audio will be transcribed after recording stops."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El audio guardado se transcribirá al detener la grabación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’audio enregistré sera transcrit après l’arrêt de l’enregistrement."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’audio salvato verrà trascritto al termine della registrazione."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "録音した音声は停止後に文字起こしされます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "녹음된 음성은 종료 후 자동으로 전사합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录音停止后将转写已保存的音频。"
+          }
+        }
+      }
+    },
+    "meeting.languages.savedAudioRetry" : {
+      "comment" : "Saved audio is retained after transcription finalization failed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Das gespeicherte Audio ist erhalten. Versuche die Apple-Transkription erneut oder nutze Whisper." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Saved audio is safe. Retry Apple transcription if available or use Whisper." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "El audio guardado está intacto. Reintenta la transcripción de Apple o usa Whisper." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "L’audio enregistré est intact. Réessayez la transcription Apple ou utilisez Whisper." } },
+        "it" : { "stringUnit" : { "state" : "translated", "value" : "L’audio salvato è al sicuro. Riprova la trascrizione Apple o usa Whisper." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "保存した音声は保持されています。Appleの文字起こしを再試行するか、Whisperを使用してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "저장된 음성은 보존되어 있습니다. Apple 전사를 재시도하거나 Whisper 전사를 사용할 수 있습니다." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已保留保存的音频。请重试 Apple 转写或使用 Whisper。" } }
+      }
+    },
     "meeting.languages.engineNotice" : {
       "comment" : "Meeting language selection, engine limits and AI accuracy disclosure.",
       "extractionState" : "manual",
@@ -70039,6 +70121,114 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在准备下载录音"
+          }
+        }
+      }
+    },
+    "meeting.liveTranscription.description" : {
+      "comment" : "Explains post-recording transcription when live transcription is disabled.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn aus, wird die Aufnahme nicht live transkribiert. Das gespeicherte Audio wird nach dem Stoppen automatisch transkribiert und verarbeitet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When off, recording skips live transcription and automatically transcribes and processes saved audio after Stop."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al desactivarla, la grabación no se transcribe en directo. El audio guardado se transcribe y procesa automáticamente al detenerse."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si elle est désactivée, l’enregistrement n’est pas transcrit en direct. L’audio enregistré est transcrit et traité automatiquement après l’arrêt."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se disattivata, la registrazione salta la trascrizione in tempo reale; l’audio salvato viene trascritto ed elaborato automaticamente al termine."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オフにすると録音中の文字起こしを行わず、停止後に保存した音声を自動で文字起こし・整理します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "끄면 녹음 중 실시간 전사를 건너뛰고, 녹음 종료 후 저장된 음성을 자동 전사·정리합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭后，录音期间不会实时转写；停止后会自动转写并整理已保存的音频。"
+          }
+        }
+      }
+    },
+    "meeting.liveTranscription.toggle" : {
+      "comment" : "Controls live transcription during meeting recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live-Transkription"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live transcription"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcripción en directo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription en direct"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trascrizione in tempo reale"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リアルタイム文字起こし"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "실시간 전사"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实时转写"
           }
         }
       }

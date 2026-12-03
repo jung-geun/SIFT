@@ -735,10 +735,12 @@ enum MeetingCaptureRecoveryPersister {
             if insertedParent, let parent { context.delete(parent) }
             throw error
         }
-        try MeetingCaptureRecoveryStore.remove(
-            meetingID: recovery.meetingID,
-            rootURL: rootURL
-        )
+        if committed || !(recovery.deferredTranscription == true || recovery.automaticLanguageDetection) {
+            try MeetingCaptureRecoveryStore.remove(
+                meetingID: recovery.meetingID,
+                rootURL: rootURL
+            )
+        }
     }
 
     private static func isCommittedPhaseTwo(

@@ -66,7 +66,10 @@ struct MeetingConversationTimeline {
         for row in rows {
             let itemPresentation = presentation[row.id]
                 ?? MeetingSpeakerContinuity.Presentation(speakerIDs: row.speakerIDs, isInherited: false, startsTurn: true, kind: .speaker)
-            if itemPresentation.startsTurn || turns.isEmpty || turns.last?.rows.first?.id.trackID != row.id.trackID {
+            let canAppend = turns.last.map {
+                $0.rows.first?.id.trackID == row.id.trackID && $0.rows.count < 32
+            } ?? false
+            if itemPresentation.startsTurn || !canAppend {
                 turns.append(Turn(rows: [row], presentation: itemPresentation))
             } else {
                 let index = turns.count - 1
@@ -234,19 +237,91 @@ enum MeetingSpeakerContinuity {
     static let maximumUnknownContextMs: Int64 = 10_000
     static let maximumAdjacentGapMs: Int64 = 5_000
     static let maximumTurnGapMs: Int64 = 10_000
+    /// Forward state after a row, so projection can resume from that row.
+    struct Checkpoint: Equatable {
+        struct Anchor: Equatable {
+            let speaker: String
+            let endMs: Int64
+        }
+        let anchor: Anchor?
+        let latestEnd: Int64?
+        /// Latest row at or before this one with measured speaker IDs.
+        let lastMeasuredRow: Int?
+    }
+
     static func project(_ rows: [MeetingConversationTimeline.Row]) -> [MeetingConversationTimeline.Row.ID: Presentation] {
-        guard !rows.isEmpty else { return [:] }
-        var blocked = Array(repeating: false, count: rows.count)
-        var latestEnd: Int64?
-        for (index, row) in rows.enumerated() {
-            let start = row.startSample ?? row.localStartMs
+        var presentations = [Presentation]()
+        var checkpoints = [Checkpoint]()
+        project(rows, from: 0, presentations: &presentations, checkpoints: &checkpoints)
+        var result: [MeetingConversationTimeline.Row.ID: Presentation] = [:]
+        for (row, presentation) in zip(rows, presentations) { result[row.id] = presentation }
+        return result
+    }
+
+    /// Earliest row to resume from after rows at `changed...` were replaced.
+    ///
+    /// Rows read later rows only through `blocked` (next row), and through their
+    /// following unknown run for bracketing and anchor inheritance; both need a
+    /// measured-speaker row earlier in the same connected run. Hence:
+    /// - with no measured row before the change, only the row just before it can
+    ///   change (its overlap test reads the changed row);
+    /// - a turn-gap or source boundary after the last measured row cuts every
+    ///   chain, so resuming there is exact while the boundary row is unchanged;
+    /// - otherwise step back over unknown rows and three measured rows: a row's
+    ///   reach is its unknown run plus terminator and successor, so this covers
+    ///   every affected row and lands on a measured row, never inside a run.
+    static func resumeIndex(
+        _ rows: [MeetingConversationTimeline.Row], changed: Int, checkpoints: [Checkpoint]
+    ) -> Int {
+        let changed = min(changed, rows.count, checkpoints.count)
+        guard changed > 0 else { return 0 }
+        guard let lastMeasured = checkpoints[changed - 1].lastMeasuredRow else { return changed - 1 }
+        var boundary = changed - 1
+        while boundary > lastMeasured {
+            if !withinTurnGap(rows[boundary - 1], rows[boundary]) { return boundary }
+            boundary -= 1
+        }
+        var index = changed
+        var knownRows = 0
+        while index > 0, knownRows < 3 {
+            index -= 1
+            if !rows[index].speakerIDs.isEmpty { knownRows += 1 }
+        }
+        return index
+    }
+
+    private static func withinTurnGap(_ left: MeetingConversationTimeline.Row, _ right: MeetingConversationTimeline.Row) -> Bool {
+        left.id.trackID == right.id.trackID && right.localStartMs >= left.localEndMs
+            && right.localStartMs - left.localEndMs <= maximumTurnGapMs
+    }
+
+    /// Recomputes presentations for `rows[start...]`. `presentations` and
+    /// `checkpoints` must hold the results for `rows[..<start]`, and `start` must
+    /// come from `resumeIndex` (or be 0).
+    static func project(
+        _ rows: [MeetingConversationTimeline.Row], from start: Int,
+        presentations: inout [Presentation], checkpoints: inout [Checkpoint]
+    ) {
+        presentations.removeSubrange(min(start, presentations.count)...)
+        checkpoints.removeSubrange(min(start, checkpoints.count)...)
+        guard start < rows.count else { return }
+        let span = rows.count - start
+        var blocked = Array(repeating: false, count: span)
+        var latestEnds = [Int64?]()
+        latestEnds.reserveCapacity(span)
+        var latestEnd = start > 0 ? checkpoints[start - 1].latestEnd : nil
+        for index in start..<rows.count {
+            let row = rows[index]
+            let rowStart = row.startSample ?? row.localStartMs
             let end = row.endSample ?? row.localEndMs
             let nextStart = index + 1 < rows.count
                 ? (rows[index + 1].startSample ?? rows[index + 1].localStartMs) : nil
-            blocked[index] = row.blocksSpeakerInheritance || row.localStartMs < 0 || row.localEndMs <= row.localStartMs
-                || latestEnd.map { start < $0 } == true || nextStart.map { $0 < end } == true
+            blocked[index - start] = row.blocksSpeakerInheritance || row.localStartMs < 0 || row.localEndMs <= row.localStartMs
+                || latestEnd.map { rowStart < $0 } == true || nextStart.map { $0 < end } == true
             latestEnd = max(latestEnd ?? end, end)
+            latestEnds.append(latestEnd)
         }
+        func isBlocked(_ index: Int) -> Bool { blocked[index - start] }
         func adjacent(_ left: MeetingConversationTimeline.Row, _ right: MeetingConversationTimeline.Row) -> Bool {
             left.id.trackID == right.id.trackID && right.localStartMs >= left.localEndMs
                 && right.localStartMs - left.localEndMs <= maximumAdjacentGapMs
@@ -257,70 +332,75 @@ enum MeetingSpeakerContinuity {
         }
         // Resolve complete unknown runs before the conservative open-tail fallback.
         // Segment speaker IDs are the anchors; interval guesses remain unchanged.
-        var bracketedSpeakers = Array<String?>(repeating: nil, count: rows.count)
-        var runStart = 0
+        var bracketedSpeakers = Array<String?>(repeating: nil, count: span)
+        var runStart = start
         while runStart < rows.count {
-            guard rows[runStart].speakerIDs.isEmpty, !blocked[runStart] else {
+            guard rows[runStart].speakerIDs.isEmpty, !isBlocked(runStart) else {
                 runStart += 1
                 continue
             }
             var runEnd = runStart + 1
             while runEnd < rows.count, rows[runEnd].speakerIDs.isEmpty,
-                  !blocked[runEnd], withinTurnGap(rows[runEnd - 1], rows[runEnd]) {
+                  !isBlocked(runEnd), withinTurnGap(rows[runEnd - 1], rows[runEnd]) {
                 runEnd += 1
             }
-            if runStart > 0, runEnd < rows.count,
-               !blocked[runStart - 1], !blocked[runEnd],
+            if runStart > start, runEnd < rows.count,
+               !isBlocked(runStart - 1), !isBlocked(runEnd),
                withinTurnGap(rows[runStart - 1], rows[runStart]),
                withinTurnGap(rows[runEnd - 1], rows[runEnd]) {
                 let before = Set(rows[runStart - 1].speakerIDs)
                 let after = Set(rows[runEnd].speakerIDs)
                 if before.count == 1, before == after, let speaker = before.first {
-                    for index in runStart..<runEnd { bracketedSpeakers[index] = speaker }
+                    for index in runStart..<runEnd { bracketedSpeakers[index - start] = speaker }
                 }
             }
             runStart = runEnd
         }
         // nil means the live tail has no following evidence yet; [] is an
         // explicit contradictory/overlap/manual boundary, never an open tail.
-        var following = Array<[String]?>(repeating: nil, count: rows.count)
-        var unknownRunEnd = rows.map(\.localEndMs)
-        for index in rows.indices.reversed() where index + 1 < rows.count {
+        var following = Array<[String]?>(repeating: nil, count: span)
+        var unknownRunEnd = rows[start...].map(\.localEndMs)
+        for index in (start..<rows.count).reversed() where index + 1 < rows.count {
+            let local = index - start
             let next = rows[index + 1]
             guard withinTurnGap(rows[index], next) else { continue }
-            if blocked[index + 1] { following[index] = []; continue }
-            if next.speakerIDs.isEmpty { unknownRunEnd[index] = unknownRunEnd[index + 1] }
+            if isBlocked(index + 1) { following[local] = []; continue }
+            if next.speakerIDs.isEmpty { unknownRunEnd[local] = unknownRunEnd[local + 1] }
             let ids = Array(Set(next.speakerIDs)).sorted()
             if !ids.isEmpty {
-                following[index] = ids.count == 1 && next.evidenceSpeakerIDs.allSatisfy({ $0 == ids[0] }) ? ids : []
+                following[local] = ids.count == 1 && next.evidenceSpeakerIDs.allSatisfy({ $0 == ids[0] }) ? ids : []
                 continue
             }
             let evidence = Array(Set(next.evidenceSpeakerIDs)).sorted()
-            if evidence.isEmpty { following[index] = following[index + 1] }
-            else if let later = following[index + 1], later != evidence { following[index] = [] }
-            else { following[index] = evidence }
+            if evidence.isEmpty { following[local] = following[local + 1] }
+            else if let later = following[local + 1], later != evidence { following[local] = [] }
+            else { following[local] = evidence }
         }
-        var result: [MeetingConversationTimeline.Row.ID: Presentation] = [:]
-        var anchor: (speaker: String, endMs: Int64)?
-        var previous: MeetingConversationTimeline.Row?
-        var previousIDs: [String] = []
-        var previousKind: Presentation.Kind?
-        for (index, row) in rows.enumerated() {
+        var anchor = start > 0 ? checkpoints[start - 1].anchor : nil
+        var lastMeasured = start > 0 ? checkpoints[start - 1].lastMeasuredRow : nil
+        var previous = start > 0 ? rows[start - 1] : nil
+        var previousIDs = start > 0 ? presentations[start - 1].speakerIDs : []
+        var previousKind = start > 0 ? presentations[start - 1].kind : nil
+        presentations.reserveCapacity(rows.count)
+        checkpoints.reserveCapacity(rows.count)
+        for index in start..<rows.count {
+            let row = rows[index]
+            let local = index - start
             let sameSource = previous?.id.trackID == row.id.trackID
-            if (previous.map({ !withinTurnGap($0, row) }) ?? true) || blocked[index] { anchor = nil }
+            if (previous.map({ !withinTurnGap($0, row) }) ?? true) || blocked[local] { anchor = nil }
             var ids = Array(Set(row.speakerIDs)).sorted()
             let adjacentToPrevious = previous.map { adjacent($0, row) } ?? false
             var inherited = false
-            let mixed = ids.isEmpty && Set(row.evidenceSpeakerIDs).count > 1 && bracketedSpeakers[index] == nil
-            if let speaker = bracketedSpeakers[index] {
+            let mixed = ids.isEmpty && Set(row.evidenceSpeakerIDs).count > 1 && bracketedSpeakers[local] == nil
+            if let speaker = bracketedSpeakers[local] {
                 ids = [speaker]
                 inherited = true
-            } else if ids.isEmpty, !blocked[index], !mixed, let known = anchor,
+            } else if ids.isEmpty, !blocked[local], !mixed, let known = anchor,
                row.localEndMs >= known.endMs,
                adjacentToPrevious,
-               unknownRunEnd[index] - known.endMs <= maximumUnknownContextMs,
+               unknownRunEnd[local] - known.endMs <= maximumUnknownContextMs,
                row.evidenceSpeakerIDs.allSatisfy({ $0 == known.speaker }),
-               following[index].map({ $0 == [known.speaker] }) ?? true {
+               following[local].map({ $0 == [known.speaker] }) ?? true {
                 ids = [known.speaker]
                 inherited = true
             }
@@ -329,26 +409,27 @@ enum MeetingSpeakerContinuity {
             // Edited segments can share an exact range while current-ID order
             // differs from lineage order. Keep their measured speaker heading
             // together without allowing overlapping unknowns to inherit it.
-            let repeatsMeasuredSpeakerRange = blocked[index] && (previous.map {
+            let repeatsMeasuredSpeakerRange = blocked[local] && (previous.map {
                 sameSource && !$0.blocksSpeakerInheritance && !row.blocksSpeakerInheritance
                     && row.localStartMs >= 0 && row.localEndMs > row.localStartMs
                     && row.localStartMs == $0.localStartMs && row.localEndMs == $0.localEndMs
                     && row.startSample == $0.startSample && row.endSample == $0.endSample
                     && !$0.speakerIDs.isEmpty && !ids.isEmpty && ids == previousIDs
             } ?? false)
-            let startsTurn = previous == nil || !sameSource || (blocked[index] && !repeatsMeasuredSpeakerRange)
+            let startsTurn = previous == nil || !sameSource || (blocked[local] && !repeatsMeasuredSpeakerRange)
                 || gapExceeded || ids != previousIDs || kind != previousKind
-            result[row.id] = Presentation(speakerIDs: ids, isInherited: inherited, startsTurn: startsTurn, kind: kind)
+            presentations.append(Presentation(speakerIDs: ids, isInherited: inherited, startsTurn: startsTurn, kind: kind))
             if !inherited {
-                let compatibleAnchor = ids.count == 1 && !blocked[index]
+                let compatibleAnchor = ids.count == 1 && !blocked[local]
                     && row.evidenceSpeakerIDs.allSatisfy({ $0 == ids[0] })
-                anchor = compatibleAnchor ? (ids[0], row.localEndMs) : nil
+                anchor = compatibleAnchor ? Checkpoint.Anchor(speaker: ids[0], endMs: row.localEndMs) : nil
             }
+            if !row.speakerIDs.isEmpty { lastMeasured = index }
+            checkpoints.append(Checkpoint(anchor: anchor, latestEnd: latestEnds[local], lastMeasuredRow: lastMeasured))
             previous = row
             previousIDs = ids
             previousKind = kind
         }
-        return result
     }
 }
 

@@ -74,11 +74,13 @@ final class AISettingsUITests: SIFTUITestCase {
         tap(app.buttons["settings.meetingRow"], message: "Open Meeting settings")
         let voice = app.switches["beta.voiceProcessing.toggle"]
         let refine = app.switches["beta.autoRefine.toggle"]
+        XCTAssertFalse(app.switches["meeting.liveTranscription.toggle"].exists,
+                       "Live transcription is chosen when starting a meeting, not in Settings.")
         requireHittable(voice, message: "Voice processing must be configurable.")
         requireHittable(refine, message: "Automatic transcript correction must be configurable.")
         set(voice, enabled: true)
         set(refine, enabled: false)
-        capture("English - meeting voice on and transcript correction off")
+        capture("English - voice on, transcript correction off")
         app.terminate()
 
         launch(.init(language: .english))
@@ -89,6 +91,21 @@ final class AISettingsUITests: SIFTUITestCase {
         XCTAssertEqual(refine.value as? String, "0", "An explicit correction opt-out must survive relaunch.")
         set(voice, enabled: false)
         set(refine, enabled: true)
+    }
+
+    func testLiveTranscriptionIsChosenOnMeetingStartCard() throws {
+        launch(.init(language: .english, startTab: .meetings, additionalArguments: ["-ui-test-reset-beta"]))
+        let liveTranscription = app.switches["meeting.liveTranscription.toggle"]
+        requireHittable(liveTranscription, message: "Live transcription must be selectable before starting a meeting.")
+        XCTAssertEqual(liveTranscription.value as? String, "0", "Live transcription must default off.")
+        set(liveTranscription, enabled: true)
+        capture("English - meeting start card with live transcription on")
+        app.terminate()
+
+        launch(.init(language: .english, startTab: .meetings))
+        requireHittable(liveTranscription, message: "Live transcription must remain selectable after relaunch.")
+        XCTAssertEqual(liveTranscription.value as? String, "1", "The last live transcription choice must be the next default.")
+        set(liveTranscription, enabled: false)
     }
 
     func testLocalFallbackControlsInstallationWithoutDownloading() throws {
