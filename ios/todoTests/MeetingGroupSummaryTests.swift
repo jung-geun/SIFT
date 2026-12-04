@@ -3,9 +3,13 @@ import SwiftData
 import Testing
 @testable import todo
 
-@Suite("Whole-group meeting summaries")
-@MainActor
-struct MeetingGroupSummaryTests {
+extension CloudSyncIsolationTests {
+    @Suite("Whole-group meeting summaries")
+    @MainActor
+    struct MeetingGroupSummaryTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingGroupSummaryTests {
     @Test("all sources retain original current-ID citations despite colliding local IDs and unknown alignment")
     func crossTrackCitations() async throws {
         let fixture = try Fixture()

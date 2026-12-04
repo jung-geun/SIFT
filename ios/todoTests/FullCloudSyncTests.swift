@@ -6,9 +6,15 @@ import Security
 import Testing
 @testable import todo
 
-@Suite("Full iCloud data reconciliation", .serialized)
-@MainActor
-struct FullCloudSyncTests {
+// These suites share the process-wide meeting capture and processing fences.
+@Suite("Cloud sync and meeting protection", .serialized)
+enum CloudSyncIsolationTests {
+    @Suite("Full iCloud data reconciliation")
+    @MainActor
+    struct FullCloudSyncTests {}
+}
+
+extension CloudSyncIsolationTests.FullCloudSyncTests {
     @MainActor
     private final class SaveProbe {
         var changes = FullCloudModelChanges()

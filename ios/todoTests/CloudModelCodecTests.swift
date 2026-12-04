@@ -3,9 +3,15 @@ import SwiftData
 import Testing
 @testable import todo
 
-@MainActor
-@Suite("Portable cloud domain codec")
-struct CloudModelCodecTests {
+extension CloudSyncIsolationTests {
+    @Suite("Portable cloud domain codec")
+    @MainActor
+    struct CloudModelCodecTests {
+        private let date = Date(timeIntervalSinceReferenceDate: 800_000_000.123456)
+    }
+}
+
+extension CloudSyncIsolationTests.CloudModelCodecTests {
     @MainActor
     private final class Stores {
         let app: ModelContext
@@ -468,8 +474,6 @@ struct CloudModelCodecTests {
         let source: VocabularySourceState
         let observation: VocabularyObservation
     }
-
-    private let date = Date(timeIntervalSinceReferenceDate: 800_000_000.123456)
 
     private func seed(_ stores: Stores) -> Records {
         let todo = Todo(title: "Edited calendar task", notes: "Full notes 한글", startDate: date,

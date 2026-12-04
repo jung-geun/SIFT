@@ -5,9 +5,13 @@ import SwiftData
 import Testing
 @testable import todo
 
-@Suite("Meeting capture recovery")
-@MainActor
-struct MeetingCaptureRecoveryTests {
+extension CloudSyncIsolationTests {
+    @Suite("Meeting capture recovery")
+    @MainActor
+    struct MeetingCaptureRecoveryTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingCaptureRecoveryTests {
     @Test("recovery marker validates audio and persists once after retry")
     func persistsOnlyAfterSuccessfulSave() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("meeting-recovery-\(UUID().uuidString)", isDirectory: true)

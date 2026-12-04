@@ -3,9 +3,13 @@ import SwiftData
 import Testing
 @testable import todo
 
-@MainActor
-@Suite("Cloud identity conflict review and recovery", .serialized)
-struct CloudSyncConflictTests {
+extension CloudSyncIsolationTests {
+    @Suite("Cloud identity conflict review and recovery")
+    @MainActor
+    struct CloudSyncConflictTests {}
+}
+
+extension CloudSyncIsolationTests.CloudSyncConflictTests {
     private enum Failure: Error { case save }
 
     @MainActor
