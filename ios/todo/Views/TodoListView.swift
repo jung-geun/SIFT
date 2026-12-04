@@ -411,9 +411,6 @@ struct TodoListView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \Todo.createdAt, order: .reverse) private var todos: [Todo]
     @Query(sort: \Persona.updatedAt, order: .reverse) private var personas: [Persona]
-    @Query private var auditEvents: [TaskAuditEvent]
-    @Query private var behaviorEvents: [TaskBehaviorEvent]
-    @Query private var memoryAnalyses: [MemoryAnalysis]
 
     @AppStorage("pieroot.todo.hasOnboarded") private var hasOnboarded = false
     @AppStorage("pieroot.todo.hasCompletedTutorial") private var hasCompletedTutorial = false
@@ -494,13 +491,16 @@ struct TodoListView: View {
     @AppStorage("pieroot.todo.iCloudInitialSyncDone") private var initialSyncDone = false
     @State private var showPostSyncPersonaSetup = false
 
-    /// 모든 CloudKit-backed 앱 스키마 엔티티의 라이브 합계.
-    private var totalSyncedCount: Int {
+    /// 모든 CloudKit-backed 앱 스키마 엔티티의 합계.
+    /// History tables are counted on demand instead of observed with `@Query`: observing them
+    /// materialized every row and re-rendered the whole list on each history insert, while the
+    /// total only matters for import progress.
+    private func totalSyncedCount() -> Int {
         todos.count
             + personas.count
-            + auditEvents.count
-            + behaviorEvents.count
-            + memoryAnalyses.count
+            + ((try? modelContext.fetchCount(FetchDescriptor<TaskAuditEvent>())) ?? 0)
+            + ((try? modelContext.fetchCount(FetchDescriptor<TaskBehaviorEvent>())) ?? 0)
+            + ((try? modelContext.fetchCount(FetchDescriptor<MemoryAnalysis>())) ?? 0)
     }
 
     private var notificationSignature: TodoNotificationSignature {
@@ -718,26 +718,42 @@ struct TodoListView: View {
             // 등록 대기열 만료 항목 자동 제거
             let now = Date()
             let analysisCalendarIDs = CalendarService.taskAnalysisCalendarIDs()
+            var deletedModels = Set<ObjectIdentifier>()
             for todo in todos where TodoEligibilityReconciler.isExpiredReview(
                 todo, now: now, selectedCalendarIDs: analysisCalendarIDs
             ) {
                 await TodoEligibilityReconciler.shared.reconcile(todo)
                 TaskBehaviorRecorder.recordDeletion(of: todo, actor: .system, in: modelContext)
+                deletedModels.insert(ObjectIdentifier(todo))
                 modelContext.delete(todo)
             }
             // Only selected, unambiguous calendar suggestions can auto-promote.
+            // Never hand just-deleted models across the await: reading a deleted, autosaved
+            // model's attributes traps, so filter by object identity without touching them.
             await TodoEligibilityReconciler.shared.promoteUpcomingRecurringReviews(
-                in: todos, now: now, selectedCalendarIDs: analysisCalendarIDs
+                in: todos.filter { !deletedModels.contains(ObjectIdentifier($0)) },
+                now: now, selectedCalendarIDs: analysisCalendarIDs
             )
             await rescheduleNotificationsIfNeeded(force: true)
             // 앱 레벨에서 initialCount: 0으로 startObserving한 경우 기준치 보정
-            syncMonitor.updateBaseline(totalSyncedCount)
+            syncMonitor.updateBaseline(totalSyncedCount())
         }
         .onChange(of: notificationSignature) {
             Task { await rescheduleNotificationsIfNeeded() }
         }
-        .onChange(of: totalSyncedCount) {
-            syncMonitor.updateCount(totalSyncedCount)
+        .task(id: syncMonitor.phase == .importing) {
+            // Import progress only; the monitor ignores counts outside `.importing`.
+            var lastTotal: Int?
+            while !Task.isCancelled, syncMonitor.phase == .importing {
+                let total = totalSyncedCount()
+                // Pin the pre-import baseline first so existing local rows never read as imported.
+                if lastTotal == nil { syncMonitor.updateBaseline(total) }
+                if total != lastTotal {
+                    syncMonitor.updateCount(total)
+                    lastTotal = total
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
         .onChange(of: syncMonitor.phase) { _, newPhase in
             guard UserCloudSyncPolicy.isRequested, FullCloudSyncService.shared.hasFinishedInitialRestore else { return }
@@ -890,11 +906,12 @@ struct TodoListView: View {
     /// Shared by list and board so both layouts expose the same tag view.
     @ViewBuilder
     private var tagFilterRow: some View {
-        if !allTagNames.isEmpty || selectedTag != nil {
+        let tagNames = allTagNames
+        if !tagNames.isEmpty || selectedTag != nil {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     tagChip(nil)
-                    ForEach(allTagNames, id: \.self) { tag in
+                    ForEach(tagNames, id: \.self) { tag in
                         tagChip(tag)
                     }
                 }

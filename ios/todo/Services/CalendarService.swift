@@ -1690,68 +1690,6 @@ extension CalendarService {
 
         _ = await syncCalendarTodos(context: context)
     }
-
-    /// Application Support 폴더 내 SQLite 관련 파일들의 크기 총합을 바이트 단위로 반환합니다.
-    private func getDatabaseSize() -> Int64 {
-        let fileManager = FileManager.default
-        guard let appSupportURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return 0 }
-        
-        var totalSize: Int64 = 0
-        let keys: [URLResourceKey] = [.fileSizeKey]
-        
-        // default.sqlite 및 shm, wal 등 데이터베이스 파일 전체의 실제 점유 크기 측정
-        if let enumerator = fileManager.enumerator(at: appSupportURL, includingPropertiesForKeys: keys) {
-            for case let fileURL as URL in enumerator {
-                let filename = fileURL.lastPathComponent
-                if fileURL.pathExtension == "sqlite" || filename.contains("default.sqlite") {
-                    if let resources = try? fileURL.resourceValues(forKeys: Set(keys)),
-                       let fileSize = resources.fileSize {
-                        totalSize += Int64(fileSize)
-                    }
-                }
-            }
-        }
-        return totalSize
-    }
-
-    /// 데이터베이스 파일 용량이 500MB를 초과하는 경우, 완료된 항목 중 가장 오래된 것부터 순차적으로 삭제합니다.
-    @MainActor
-    func cleanupOldCompletedTodos(context: ModelContext) async {
-        let maxSizeLimit: Int64 = 500 * 1024 * 1024 // 500MB
-
-        var currentSize = getDatabaseSize()
-        guard currentSize > maxSizeLimit else { return }
-
-        // 완료된 할 일 중 완료일(completedAt)이 오래된 순으로 정렬하여 조회
-        let descriptor = FetchDescriptor<Todo>(
-            predicate: #Predicate<Todo> { $0.isCompleted },
-            sortBy: [SortDescriptor(\.completedAt, order: .forward)]
-        )
-
-        guard let completedTodos = try? context.fetch(descriptor), !completedTodos.isEmpty else { return }
-
-        var deletedCount = 0
-        for todo in completedTodos {
-            TaskBehaviorRecorder.recordDeletion(of: todo, actor: .system, in: context)
-            context.delete(todo)
-            deletedCount += 1
-
-            // 50개 삭제할 때마다 임시 저장 및 실제 용량 재평가 (과도한 파일 I/O 방지)
-            if deletedCount % 50 == 0 {
-                try? context.save()
-                currentSize = getDatabaseSize()
-                if currentSize <= maxSizeLimit {
-                    break
-                }
-            }
-        }
-
-        if deletedCount % 50 != 0 {
-            try? context.save()
-        }
-
-        print("[Database Cleanup] 용량 초과로 완료된 할 일 \(deletedCount)개 삭제 완료. 현재 용량: \(getDatabaseSize() / 1024 / 1024)MB")
-    }
 }
 
 // MARK: - 캘린더 소스 관리 + 이벤트 CRUD

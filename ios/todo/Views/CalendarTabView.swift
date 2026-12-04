@@ -21,7 +21,8 @@ struct CalendarTabView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.appTutorialState) private var tutorial
-    @Query private var allTodos: [Todo]
+    /// Every calendar surface drops completed tasks, so never load the growing completed history.
+    @Query(filter: #Predicate<Todo> { !$0.isCompleted }) private var allTodos: [Todo]
     @State private var calendar = Calendar.current
     @State private var today = Calendar.current.startOfDay(for: Date())
     @State private var eventWindow = CalendarEventWindow { start, end in

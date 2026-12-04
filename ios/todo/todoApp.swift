@@ -359,9 +359,11 @@ struct todoApp: App {
 
     static func deduplicateCalendarTodos(context: ModelContext) {
         do {
-            let descriptor = FetchDescriptor<Todo>()
-            let allTodos = try context.fetch(descriptor)
-            let todos = allTodos.filter { $0.todoSource == .calendar }
+            // Filter in the store: launch must not materialize the whole task history.
+            let calendarRaw = TodoSource.calendar.rawValue
+            let todos = try context.fetch(FetchDescriptor<Todo>(
+                predicate: #Predicate { $0.source == calendarRaw }
+            ))
             guard todos.count > 1 else { return }
 
             var seenKeys: [String: Todo] = [:]
@@ -659,7 +661,6 @@ struct todoApp: App {
                     if UserCloudSyncPolicy.isRequested, !(await FullCloudSyncService.shared.waitForTaskRestore()) { return }
                     await CalendarService.shared.runWeeklyImportIfDue(context: ctx)
                     await CalendarService.shared.syncCalendarWithTodos(context: ctx)
-                    await CalendarService.shared.cleanupOldCompletedTodos(context: ctx)
                 }
             }
             .onChange(of: appData.rebuildID) { _, _ in
@@ -700,7 +701,6 @@ struct todoApp: App {
                 Task {
                     await CalendarService.shared.runWeeklyImportIfDue(context: ctx)
                     await CalendarService.shared.syncCalendarWithTodos(context: ctx)
-                    await CalendarService.shared.cleanupOldCompletedTodos(context: ctx)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .gmailAuthChanged)) { _ in
@@ -803,7 +803,6 @@ struct todoApp: App {
                             if UserCloudSyncPolicy.isRequested, !(await FullCloudSyncService.shared.waitForTaskRestore()) { return }
                             await CalendarService.shared.runWeeklyImportIfDue(context: ctx)
                             await CalendarService.shared.syncCalendarWithTodos(context: ctx)
-                            await CalendarService.shared.cleanupOldCompletedTodos(context: ctx)
                         }
                     }
                     if !uiTestSkipsLiveMailSync {
