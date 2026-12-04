@@ -1228,4 +1228,93 @@ extension MailboxIncrementalSyncCoordinatorTests {
         #expect(await coordinator.prefetchBodies(provider: .gmail))
         #expect(provider.contentCalls.isEmpty)
     }
+
+    @Test("unreadable bodies wait out the retry cooldown instead of re-downloading every poll")
+    func unreadableBodiesRespectRetryCooldown() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        try insertBodyBacklog(2, in: ModelContext(container))
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        provider.contentErrors["1"] = GmailIMAPError.noSelectableTextPart
+        provider.contentErrors["2"] = GmailIMAPError.noSelectableTextPart
+        var time = Date(timeIntervalSince1970: 50_000)
+        func round() async -> Int {
+            let context = ModelContext(container)
+            let coordinator = MailboxIncrementalSyncCoordinator(
+                localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+                makeContext: { context }, resolveProvider: { _ in provider },
+                ensureReady: { _, _, _ in true }, defaults: defaults, now: { time }
+            )
+            let before = provider.contentCalls.count
+            _ = await coordinator.prefetchBodies(provider: .gmail)
+            return provider.contentCalls.count - before
+        }
+        #expect(await round() == 2)
+        for _ in 0..<5 {
+            time = time.addingTimeInterval(MailboxPagingPolicy.pollInterval)
+            #expect(await round() == 0)
+        }
+        time = time.addingTimeInterval(MailboxPagingPolicy.bodyPrefetchRetryCooldown)
+        #expect(await round() == 2)
+    }
+
+    @Test("a transient body failure stays eligible on the next poll instead of waiting out the cooldown")
+    func transientBodyFailureIsNotCooledDown() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        try insertBodyBacklog(1, in: ModelContext(container))
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        provider.contentErrors["1"] = GmailIMAPError.transport("Synthetic offline")
+        var time = Date(timeIntervalSince1970: 60_000)
+        func round() async -> Bool {
+            let context = ModelContext(container)
+            let coordinator = MailboxIncrementalSyncCoordinator(
+                localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+                makeContext: { context }, resolveProvider: { _ in provider },
+                ensureReady: { _, _, _ in true }, defaults: defaults, now: { time }
+            )
+            return await coordinator.prefetchBodies(provider: .gmail)
+        }
+        #expect(!(await round()))
+        provider.contentErrors["1"] = nil
+        time = time.addingTimeInterval(MailboxPagingPolicy.pollInterval)
+        #expect(await round())
+        #expect(provider.contentCalls == ["1", "1"])
+        #expect(try ModelContext(container).fetch(FetchDescriptor<EmailMessage>()).first?.hasCompleteBody == true)
+    }
+
+    @Test("a prefetch batch pages past rows that already carry a current analysis")
+    func prefetchPagesPastCurrentlyAnalyzedRows() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let analyzedCount = MailboxPagingPolicy.bodyPrefetchScanPageSize * 2 + 3
+        for index in 1...analyzedCount {
+            // Newer than the backlog below, so they sort first in every page.
+            let email = EmailMessage(
+                id: "analyzed-\(index)", subject: "Subject \(index)", body: "Synced body \(index)",
+                receivedAt: Date(timeIntervalSince1970: 10_000 + Double(index)),
+                provider: .gmail, rawMessageID: "a\(index)", isInInbox: true,
+                sourceAccountNamespace: "user@gmail.com"
+            )
+            email.analysisState = .analyzed
+            email.analysisVersion = EmailAnalysisContract.summaryContractVersion
+            email.analysisSummary = "Synced summary"
+            email.analyzedBodyFingerprint = EmailAnalysisContract.fingerprint(subject: email.subject, body: email.body)
+            context.insert(email)
+        }
+        try context.save()
+        try insertBodyBacklog(3, in: context)
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        let coordinator = MailboxIncrementalSyncCoordinator(
+            localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+            makeContext: { context }, resolveProvider: { _ in provider },
+            ensureReady: { _, _, _ in true }, defaults: defaults, enqueueAnalysis: { _, _ in }
+        )
+        #expect(await coordinator.prefetchBodies(provider: .gmail))
+        #expect(provider.contentCalls == ["3", "2", "1"])
+    }
 }

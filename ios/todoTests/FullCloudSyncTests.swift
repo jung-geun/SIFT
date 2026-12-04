@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftData
 import LocalAuthentication
@@ -1592,7 +1593,7 @@ struct FullCloudSyncTests {
         #expect(!CloudFileStore.isPortablePath("Meetings/../LocalHealthHistory/history.json"))
     }
 
-    @Test("Periodic worker skips idle 20s ticks, runs a 5-minute safety pass, and never skips edits, cloud imports, conflicts, deletions or replays")
+    @Test("Periodic worker skips idle 20s ticks, runs a 5-minute safety pass, never skips edits, cloud imports, deletions or replays, and backs off an unchanged conflict")
     func periodicTickSkipsIdleAndRunsOnChangesSafetyConflictsDeletionsAndReplays() async throws {
         let fixture = try CloudSyncFixture()
         defer { fixture.remove() }
@@ -1704,10 +1705,16 @@ struct FullCloudSyncTests {
         now = now.addingTimeInterval(20)
         #expect(try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes))
         #expect(!service.conflicts.isEmpty)
-        // Even without any further local or cloud signals, a pending conflict must NOT skip!
+        // The first retry of a pending conflict still runs on the next tick...
         now = now.addingTimeInterval(20)
         #expect(service.shouldRunPeriodicSynchronization(now: now))
         #expect(try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes))
+        // ...then unchanged retries back off instead of a full pass every 20 s.
+        now = now.addingTimeInterval(20)
+        #expect(!service.shouldRunPeriodicSynchronization(now: now))
+        now = now.addingTimeInterval(20)
+        #expect(try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes))
+        #expect(!service.conflicts.isEmpty)
 
         // 8. Pending replay / deletion intent in journal never skips!
         let replayFixture = try CloudSyncFixture()
@@ -1796,6 +1803,141 @@ struct FullCloudSyncTests {
         #expect(try await service.runIsolatedPeriodicTickForTesting(
             now: now.addingTimeInterval(60), reconcilePassCount: &passes))
         #expect(passes == 2)
+    }
+
+    private func isolatedService(_ fixture: CloudSyncFixture, name: String) throws
+        -> (service: FullCloudSyncService, app: ModelContext, email: ModelContext) {
+        func context(_ schema: Schema) throws -> ModelContext {
+            let ctx = ModelContext(try ModelContainer(for: schema,
+                configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]))
+            ctx.autosaveEnabled = false
+            return ctx
+        }
+        let app = try context(AppDataContainer.appSchema)
+        let email = try context(AppDataContainer.emailSchema)
+        let cloudContext = ModelContext(fixture.cloud)
+        cloudContext.autosaveEnabled = false
+        let engine = try FullCloudSyncEngine(cloud: cloudContext, installationID: UUID().uuidString,
+            journalURL: fixture.root.appendingPathComponent("\(name)-journal.json"))
+        let service = FullCloudSyncService(conflictApp: app, conflictEmail: email,
+            conflictMeeting: try context(AppDataContainer.meetingSchema),
+            engine: engine, archiveURL: fixture.root.appendingPathComponent("\(name)-conflicts.json"))
+        service.attachIsolatedObserversForTesting()
+        return (service, app, email)
+    }
+
+    @Test("Device-local mail bookkeeping saves neither fence nor wake the full pass, but a pending portable edit still does")
+    func deviceLocalMailSavesDoNotWakeFullPass() async throws {
+        let fixture = try CloudSyncFixture()
+        defer { fixture.remove() }
+        let (service, _, email) = try isolatedService(fixture, name: "device-local")
+        let message = EmailMessage(id: "device-local-1", subject: "Subject", body: "Body",
+            receivedAt: Date(timeIntervalSince1970: 100), provider: .gmail, rawMessageID: "1",
+            isInInbox: true, sourceAccountNamespace: "user@gmail.com")
+        message.hasBeenViewedInApp = false
+        email.insert(message)
+        try email.save()
+        let defaults = try #require(UserDefaults(suiteName: "device-local-\(UUID().uuidString)"))
+        let store = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
+        var passes = 0
+        let now = Date(timeIntervalSinceReferenceDate: 840_000_000)
+        #expect(try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes))
+        #expect(!service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(20)))
+
+        try store.recordBodyFetchAttempt(for: message, at: now, in: email)
+        try store.markViewedInApp(message, in: email)
+        #expect(email.author == nil)
+        #expect(!service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(40)))
+        #expect(!(try await service.runIsolatedPeriodicTickForTesting(
+            now: now.addingTimeInterval(40), reconcilePassCount: &passes)))
+        #expect(passes == 1)
+
+        // An unsaved portable edit rides along with the bookkeeping save: it must sync.
+        message.subject = "Edited subject"
+        try store.recordBodyFetchAttempt(for: message, at: now.addingTimeInterval(60), in: email)
+        #expect(service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(60)))
+    }
+
+    @Test("An unchanged unclean pass backs off up to the safety interval, and any change, cloud event or foreground resets it")
+    func uncleanPassBacksOffUntilSomethingChanges() async throws {
+        #expect([1, 2, 3, 4, 5, 12].map(FullCloudSyncService.uncleanRetryDelay(attempts:)) == [20, 40, 80, 160, 300, 300])
+        let fixture = try CloudSyncFixture()
+        defer { fixture.remove() }
+        let (service, app, _) = try isolatedService(fixture, name: "backoff")
+        // Two differing local rows with one identity: a conflict only the user can resolve.
+        let first = Todo(title: "First")
+        let second = Todo(title: "Second")
+        second.id = first.id
+        app.insert(first)
+        app.insert(second)
+        try app.save()
+        var passes = 0
+        var now = Date(timeIntervalSinceReferenceDate: 850_000_000)
+        func tick(after seconds: TimeInterval) async throws -> Bool {
+            now = now.addingTimeInterval(seconds)
+            return try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes)
+        }
+        #expect(try await tick(after: 0))           // attempt 1
+        #expect(try await tick(after: 20))          // attempt 2 after 20 s
+        #expect(!(try await tick(after: 20)))
+        #expect(try await tick(after: 20))          // attempt 3 after 40 s
+        #expect(!(try await tick(after: 60)))
+        #expect(try await tick(after: 20))          // attempt 4 after 80 s
+        #expect(passes == 4)
+
+        // A cloud event or returning to the foreground retries promptly.
+        #expect(!(try await tick(after: 1)))
+        service.enterForeground()
+        #expect(try await tick(after: 1))
+        #expect(!(try await tick(after: 1)))
+        service.recordCloudImportSignalForTesting()
+        #expect(try await tick(after: 0))
+
+        // A local edit moves a generation and bypasses the backoff at once.
+        #expect(!(try await tick(after: 1)))
+        app.insert(Todo(title: "Unrelated"))
+        try app.save()
+        #expect(try await tick(after: 0))
+        #expect(passes == 7)
+    }
+
+    @Test("Bursts of defaults notifications coalesce into a bounded number of fingerprint checks")
+    func defaultsNotificationsCoalesce() async throws {
+        let center = NotificationCenter()
+        var signals = 0
+        let subscription = FullCloudSyncService.defaultsChangeSignals(from: center).sink { signals += 1 }
+        defer { subscription.cancel() }
+        for _ in 0..<50 { center.post(name: UserDefaults.didChangeNotification, object: nil) }
+        try await Task.sleep(for: .seconds(1.2))
+        #expect((1...2).contains(signals))
+        let afterBurst = signals
+        center.post(name: UserDefaults.didChangeNotification, object: nil)
+        try await Task.sleep(for: .seconds(1.2))
+        #expect(signals == afterBurst + 1)
+    }
+
+    @Test("A shadow-store import forces a pass without recapturing local data, while a legacy import recaptures")
+    func shadowImportDoesNotInvalidateLocalCapture() async throws {
+        let fixture = try CloudSyncFixture()
+        defer { fixture.remove() }
+        let (service, app, _) = try isolatedService(fixture, name: "imports")
+        app.insert(Todo(title: "Local task"))
+        try app.save()
+        var passes = 0
+        let now = Date(timeIntervalSinceReferenceDate: 860_000_000)
+        #expect(try await service.runIsolatedPeriodicTickForTesting(now: now, reconcilePassCount: &passes))
+        #expect(!service.modelDataDirtyForTesting)
+
+        service.recordCloudImportSignalForTesting()
+        #expect(!service.modelDataDirtyForTesting)
+        #expect(service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(20)))
+        #expect(try await service.runIsolatedPeriodicTickForTesting(
+            now: now.addingTimeInterval(20), reconcilePassCount: &passes))
+        #expect(!service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(40)))
+
+        service.recordCloudImportSignalForTesting(fromLegacyStore: true)
+        #expect(service.modelDataDirtyForTesting)
+        #expect(service.shouldRunPeriodicSynchronization(now: now.addingTimeInterval(60)))
     }
 }
 

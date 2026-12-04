@@ -1113,6 +1113,31 @@ struct CloudModelCodecTests {
         try destination.apply(edited)
         #expect(try destination.capture() == edited)
     }
+    @Test("Identity predicate lookups match unsaved and saved rows of every entity without duplicating them")
+    func identityLookupsMatchPendingAndSavedRowsForEveryEntity() throws {
+        let source = try Stores(), destination = try Stores()
+        let records = seed(source)
+        source.app.insert(Memo(text: "Lookup memo", createdAt: date, updatedAt: date))
+        let original = try source.capture()
+        let entities = Set(original.keys.compactMap(CloudModelCodec.entityName(for:)))
+        #expect(entities == CloudModelCodec.entityNames)
+        // A second apply before any save must find the pending insert, not add a copy.
+        try destination.apply(original)
+        try destination.apply(original)
+        #expect(try destination.capture() == original)
+        try destination.save()
+        records.glossary.canonical = "Lookup edit"
+        records.ledger.revision += 1
+        records.email.subject = "Lookup subject"
+        let edited = try source.capture()
+        try destination.apply(edited)
+        #expect(try destination.capture() == edited)
+        // Tombstones resolve through the same lookup.
+        let ledgerKey = try #require(edited.keys.first(where: { $0.hasPrefix("MailAnalysisLedgerRecord/") }))
+        try destination.apply(ledgerKey, nil)
+        #expect(try destination.app.fetch(FetchDescriptor<MailAnalysisLedgerRecord>()).isEmpty)
+    }
+
     @Test("Legacy ledger natural identity is identical across independent stores")
     func ledgerNaturalIdentityAcrossStores() throws {
         let first = try Stores(), second = try Stores()

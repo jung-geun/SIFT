@@ -463,6 +463,11 @@ final class MailboxIncrementalSyncCoordinator {
         }
     }
 
+    private func releaseBodyAttempt(_ email: EmailMessage, at cutoff: Date, in context: ModelContext) {
+        guard email.modelContext != nil else { return }
+        try? localStore.recordBodyFetchAttempt(for: email, at: cutoff, in: context)
+    }
+
     private func prefetchBodyBatch(
         provider: MailProvider,
         namespace: String,
@@ -475,10 +480,12 @@ final class MailboxIncrementalSyncCoordinator {
            now().timeIntervalSince(last) < MailboxPagingPolicy.updatesMinimumInterval { return }
         lastBodyAttempt[attemptKey] = now()
         let providerRaw = provider.rawValue
+        let retryCutoff = now().addingTimeInterval(-MailboxPagingPolicy.bodyPrefetchRetryCooldown)
         var descriptor = FetchDescriptor<EmailMessage>(
             predicate: #Predicate {
                 $0.providerRawValue == providerRaw && $0.sourceAccountNamespace == namespace
                     && $0.isInInbox && $0.bodyContentVersion != 1
+                    && $0.lastBodyFetchAttemptAt <= retryCutoff
             },
             // Unattempted rows first, then least recently attempted failures.
             // The durable order progresses even when an entire batch is unreadable.
@@ -488,11 +495,19 @@ final class MailboxIncrementalSyncCoordinator {
                 SortDescriptor(\.rawMessageID)
             ]
         )
-        let candidates = Array(
-            try context.fetch(descriptor).lazy.filter {
+        // Rows with a current analysis are skipped without an attempt stamp, so
+        // they keep sorting first. Page past them instead of one bounded window.
+        let pageSize = MailboxPagingPolicy.bodyPrefetchScanPageSize
+        descriptor.fetchLimit = pageSize
+        var candidates = [EmailMessage]()
+        while candidates.count < MailboxPagingPolicy.bodyPrefetchBatchSize {
+            let page = try context.fetch(descriptor)
+            candidates += page.lazy.filter {
                 !(EmailAnalysisContract.isCurrentAnalysis($0) && $0.analysisFailureReasonRaw == nil)
-            }.prefix(MailboxPagingPolicy.bodyPrefetchBatchSize)
-        )
+            }.prefix(MailboxPagingPolicy.bodyPrefetchBatchSize - candidates.count)
+            guard page.count == pageSize else { break }
+            descriptor.fetchOffset = (descriptor.fetchOffset ?? 0) + pageSize
+        }
         let mailbox = resolveProvider(provider)
         let session = await sessionGeneration(provider)
         for email in candidates {
@@ -527,8 +542,14 @@ final class MailboxIncrementalSyncCoordinator {
             } catch IMAPTextBodyError.noReadableText {
                 continue
             } catch GmailIMAPError.credentialRejected {
+                releaseBodyAttempt(email, at: retryCutoff, in: context)
                 IMAPCredentialStore.markCredentialRejected(for: namespace)
                 throw GmailIMAPError.credentialRejected
+            } catch {
+                // Only unreadable bodies wait out the cooldown. A transient or
+                // cancelled fetch stays eligible, ordered behind unattempted rows.
+                releaseBodyAttempt(email, at: retryCutoff, in: context)
+                throw error
             }
         }
     }

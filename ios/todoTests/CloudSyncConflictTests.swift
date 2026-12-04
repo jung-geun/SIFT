@@ -189,6 +189,30 @@ struct CloudSyncConflictTests {
         #expect(f.service.retainedConflicts.isEmpty)
     }
 
+    @Test("A cloud import landing during review rejects refresh and selection without touching local rows")
+    func cloudImportDuringReviewIsStale() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let first = try f.todo("First")
+        let second = try f.todo("Second", id: first.id)
+        try await f.service.refreshConflicts()
+        let conflict = try #require(f.service.conflicts.first)
+        // Shadow imports no longer bump local model generations, so the review
+        // fences must notice the cloud change on their own.
+        f.service.conflictReviewWillValidateForTesting = { f.service.recordCloudImportSignalForTesting() }
+        await #expect(throws: CloudSyncConflictError.staleSelection) { try await f.service.refreshConflicts() }
+        await #expect(throws: CloudSyncConflictError.staleSelection) {
+            try await f.service.resolveConflict(conflict, selecting: conflict.versions[0].id)
+        }
+        #expect(first.title == "First" && second.title == "Second")
+        #expect(f.service.retainedConflicts.isEmpty)
+        f.service.conflictReviewWillValidateForTesting = nil
+        try await f.service.refreshConflicts()
+        let current = try #require(f.service.conflicts.first)
+        try await f.service.resolveConflict(current, selecting: current.versions[0].id)
+        #expect(f.service.conflicts.isEmpty)
+    }
+
     @Test("Canonical save failure leaves originals, remote rows and checkpoint intact but retains recovery copies")
     func localSaveFailure() async throws {
         let f = try Fixture()

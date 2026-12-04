@@ -422,4 +422,10 @@ enum MailboxPagingPolicy {
     nonisolated static let backgroundRefreshInterval: TimeInterval = 15 * 60
     nonisolated static let maxUpdateDrainPages = 10
     nonisolated static let bodyPrefetchBatchSize = 8
+    /// A row whose last background body fetch was attempted within this window
+    /// is skipped. Unreadable mail (attachment-only, oversized, no text part) has
+    /// no durable marker, so the attempt timestamp is what stops re-downloading it.
+    nonisolated static let bodyPrefetchRetryCooldown: TimeInterval = 60 * 60
+    /// Candidate rows read per store fetch while filling one prefetch batch.
+    nonisolated static let bodyPrefetchScanPageSize = 32
 }

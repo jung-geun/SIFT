@@ -268,7 +268,8 @@ nonisolated final class FullCloudSaveFence: @unchecked Sendable {
 
     @discardableResult
     func observe(_ notification: Notification) -> Bool {
-        lock.withLock {
+        guard !CloudModelCodec.isDeviceLocalSave(notification) else { return false }
+        return lock.withLock {
             if let context = notification.object as? ModelContext,
                ignored.contains(ObjectIdentifier(context)) { return false }
             let keys: [ModelContext.NotificationKey] = [.insertedIdentifiers, .updatedIdentifiers, .deletedIdentifiers]
@@ -498,6 +499,17 @@ final class FullCloudSyncService: ObservableObject {
         let observation: ReconcileObservation
     }
 
+    /// A pass that ended unclean without making progress (an unresolved
+    /// conflict, a persisting failure, a deferred recording). Repeating it while
+    /// nothing has changed cannot finish it, so periodic retries back off.
+    private struct UncleanReconcileBackoff {
+        let completedAt: Date
+        let observation: ReconcileObservation
+        let recordingDeferred: Bool
+        let attempts: Int
+    }
+    static let uncleanRetryBaseDelay: TimeInterval = 20
+
     private static let usesSyntheticEnvironment: Bool = {
         #if DEBUG
         let environment = ProcessInfo.processInfo.environment
@@ -574,6 +586,7 @@ final class FullCloudSyncService: ObservableObject {
     /// Device-local defaults (retry markers, cursors) must not wake the full pass.
     private var portablePreferenceFingerprint: String?
     private var lastCleanReconcile: CleanReconcileBaseline?
+    private var uncleanBackoff: UncleanReconcileBackoff?
     private let saveFence = FullCloudSaveFence(entities: CloudModelCodec.entityNames)
     private let fileStore: CloudFileStore
     private let root: URL
@@ -610,7 +623,8 @@ final class FullCloudSyncService: ObservableObject {
         saveSubscription = NotificationCenter.default.publisher(for: ModelContext.didSave)
             .sink { [weak self, saveFence] notification in
                 guard let context = notification.object as? ModelContext,
-                      tracked.contains(ObjectIdentifier(context)) else { return }
+                      tracked.contains(ObjectIdentifier(context)),
+                      !CloudModelCodec.isDeviceLocalSave(notification) else { return }
                 saveFence.observe(notification)
                 if Thread.isMainThread {
                     MainActor.assumeIsolated { self?.handleLocalSave(notification) }
@@ -620,9 +634,14 @@ final class FullCloudSyncService: ObservableObject {
             }
     }
 
-    func recordCloudImportSignalForTesting() {
-        recordCloudImportCompletion()
+    func recordCloudImportSignalForTesting(fromLegacyStore: Bool = false) {
+        recordCloudImportCompletion(fromLegacyStore: fromLegacyStore)
     }
+
+    var modelDataDirtyForTesting: Bool { modelDataDirty }
+    /// Runs where a conflict review has awaited the cloud and is about to check
+    /// its fences, standing in for a cloud import that lands during that await.
+    var conflictReviewWillValidateForTesting: (() -> Void)?
 
     @discardableResult
     func runIsolatedPeriodicTickForTesting(now: Date, reconcilePassCount: inout Int) async throws -> Bool {
@@ -757,13 +776,17 @@ final class FullCloudSyncService: ObservableObject {
         guard let engine else { throw CloudSyncConflictError.syncUnavailable }
         guard !resolvingConflict else { throw CloudSyncConflictError.busy }
         let generation = accountGeneration
+        let cloudGeneration = cloudChangeGeneration
         let localVersions = modelChanges.generations
         let savedVersion = saveFence.snapshot()
         let contexts = try reviewContexts()
         let snapshot = try reviewSnapshot(contexts)
         let reviewed = try await engine.modelConflicts(local: snapshot)
+        #if DEBUG || SIFT_QA
+        conflictReviewWillValidateForTesting?()
+        #endif
         let fresh = try reviewSnapshot(contexts)
-        guard generation == accountGeneration, reviewed.allSatisfy({ conflict in
+        guard generation == accountGeneration, cloudGeneration == cloudChangeGeneration, reviewed.allSatisfy({ conflict in
             modelChanges.isCurrent(key: conflict.itemKey, snapshot: localVersions)
                 && saveFence.isCurrent(key: conflict.itemKey, snapshot: savedVersion)
                 && Set(snapshot.versions[conflict.itemKey, default: []]) == Set(fresh.versions[conflict.itemKey, default: []])
@@ -820,6 +843,7 @@ final class FullCloudSyncService: ObservableObject {
         guard !MeetingCaptureCoordinator.hasActiveMeetingWorkForCloudSync else { throw CloudSyncConflictError.recordingActive }
         guard let engine, let conflictArchive else { throw CloudSyncConflictError.syncUnavailable }
         let generation = accountGeneration
+        let cloudGeneration = cloudChangeGeneration
         let localVersions = modelChanges.generations
         let savedVersion = saveFence.snapshot()
         let contexts = try reviewContexts()
@@ -832,7 +856,11 @@ final class FullCloudSyncService: ObservableObject {
         resolvingConflict = true
         defer { resolvingConflict = false }
         let current = try await currentReview(key: conflict.itemKey, retained: requestedRetained, contexts: contexts)
-        guard generation == accountGeneration, modelChanges.isCurrent(key: conflict.itemKey, snapshot: localVersions),
+        #if DEBUG || SIFT_QA
+        conflictReviewWillValidateForTesting?()
+        #endif
+        guard generation == accountGeneration, cloudGeneration == cloudChangeGeneration,
+              modelChanges.isCurrent(key: conflict.itemKey, snapshot: localVersions),
               saveFence.isCurrent(key: conflict.itemKey, snapshot: savedVersion),
               current.fingerprint == conflict.fingerprint else {
             throw CloudSyncConflictError.staleSelection
@@ -851,7 +879,7 @@ final class FullCloudSyncService: ObservableObject {
         if conflictContexts != nil { isAuthorized = { true } }
         else { isAuthorized = UserCloudSyncPolicy.captureAuthorization() }
         let valid = {
-            generation == self.accountGeneration && isAuthorized()
+            generation == self.accountGeneration && cloudGeneration == self.cloudChangeGeneration && isAuthorized()
                 && self.saveFence.isCurrent(key: conflict.itemKey, snapshot: savedVersion)
                 && self.modelChanges.isCurrent(key: conflict.itemKey, snapshot: localVersions)
                 && !MeetingCaptureCoordinator.hasActiveMeetingWorkForCloudSync
@@ -949,12 +977,13 @@ final class FullCloudSyncService: ObservableObject {
                     self?.retainedConflicts = []
                 }
             }
-        defaultsSubscription = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.handleDefaultsChange() }
+        defaultsSubscription = Self.defaultsChangeSignals()
+            .sink { [weak self] in self?.handleDefaultsChange() }
         let saveFence = self.saveFence
         saveSubscription = NotificationCenter.default.publisher(for: ModelContext.didSave)
             .sink { [weak self, saveFence] notification in
+                // Decide on the saving thread: the author marker is reset right after save().
+                guard !CloudModelCodec.isDeviceLocalSave(notification) else { return }
                 saveFence.observe(notification)
                 if Thread.isMainThread {
                     // Observe MainActor edits before a suspended restore resumes.
@@ -977,7 +1006,12 @@ final class FullCloudSyncService: ObservableObject {
                     try await self.synchronizeNow()
                 }) ?? true
                 // Idle ticks skip the full pass; still poll credential changes that arrive via iCloud Keychain.
-                if !ran, UserCloudSyncPolicy.isEnabled { _ = await self.connectionSync.reconcile() }
+                if !ran, UserCloudSyncPolicy.isEnabled {
+                    let before = self.connectionSync.state
+                    _ = await self.connectionSync.reconcile()
+                    // Connection recovery moves no generation; end an unclean backoff.
+                    if self.connectionSync.state != before { self.uncleanBackoff = nil }
+                }
                 do { try await Task.sleep(for: Self.periodicTickInterval) }
                 catch { break }
             }
@@ -1052,10 +1086,12 @@ final class FullCloudSyncService: ObservableObject {
         defaultsChangeGeneration = 0
         portablePreferenceFingerprint = nil
         lastCleanReconcile = nil
+        uncleanBackoff = nil
         // No key downgrade, shared deletion, signout or empty alternate store.
     }
 
     func enterForeground() {
+        uncleanBackoff = nil
         guard UserCloudSyncPolicy.isRequested else { return }
         start()
         schedule()
@@ -1123,6 +1159,19 @@ final class FullCloudSyncService: ObservableObject {
         return CloudFileStore.digest(hash)
     }
 
+    static let defaultsChangeCoalescingInterval: DispatchQueue.SchedulerTimeType.Stride = .milliseconds(500)
+
+    /// Every defaults write in the process posts `didChangeNotification`, and each
+    /// fingerprint check snapshots and hashes all portable preferences. Coalesce a
+    /// burst into one check on main. `throttle(latest:)` bounds the delay even
+    /// under a continuous stream, where a debounce could postpone it indefinitely.
+    static func defaultsChangeSignals(from center: NotificationCenter = .default) -> AnyPublisher<Void, Never> {
+        center.publisher(for: UserDefaults.didChangeNotification)
+            .map { _ in () }
+            .throttle(for: defaultsChangeCoalescingInterval, scheduler: DispatchQueue.main, latest: true)
+            .eraseToAnyPublisher()
+    }
+
     /// Only a changed portable preference (or an unreadable snapshot, treated
     /// conservatively) counts as a local change and schedules a pass.
     func handleDefaultsChange() {
@@ -1157,14 +1206,54 @@ final class FullCloudSyncService: ObservableObject {
               activeCloudImports.isEmpty,
               conflictContexts != nil || connectionSync.state != .failed else {
             lastCleanReconcile = nil
+            if rerunForLocalSave || dependencyContinuation {
+                uncleanBackoff = nil // Progress was made; the follow-up runs promptly.
+            } else {
+                let repeated = uncleanBackoff.map { Self.sameGenerations($0.observation, observation) } ?? false
+                uncleanBackoff = UncleanReconcileBackoff(completedAt: now, observation: observation,
+                    recordingDeferred: isRecordingDeferred,
+                    attempts: repeated ? (uncleanBackoff?.attempts ?? 0) + 1 : 1)
+            }
             return
         }
+        uncleanBackoff = nil
         lastCleanReconcile = CleanReconcileBaseline(completedAt: now, observation: observation)
+    }
+
+    private static func sameGenerations(_ lhs: ReconcileObservation, _ rhs: ReconcileObservation) -> Bool {
+        lhs.saveVersion == rhs.saveVersion && lhs.modelGenerations == rhs.modelGenerations
+            && lhs.defaultsGeneration == rhs.defaultsGeneration && lhs.routineGeneration == rhs.routineGeneration
+            && lhs.cloudGeneration == rhs.cloudGeneration
+    }
+
+    /// 20 s, 40 s, 80 s, 160 s, then the 5-minute safety interval.
+    static func uncleanRetryDelay(attempts: Int) -> TimeInterval {
+        let exponent = Double(min(max(attempts - 1, 0), 16))
+        return min(uncleanRetryBaseDelay * pow(2, exponent), safetyFullPassInterval)
+    }
+
+    /// True while an unclean pass is being retried with nothing changed since:
+    /// no model/save/defaults/routine/cloud generation moved, no progress is
+    /// pending, and meeting capture state is the one that pass observed.
+    private func isBackingOffUncleanReconcile(now: Date) -> Bool {
+        guard let backoff = uncleanBackoff,
+              !rerunForLocalSave, !dependencyContinuation, activeCloudImports.isEmpty,
+              modelChanges.generations == backoff.observation.modelGenerations,
+              saveFence.snapshot() == backoff.observation.saveVersion,
+              defaultsChangeGeneration == backoff.observation.defaultsGeneration,
+              RoutineStore.shared.changeGeneration == backoff.observation.routineGeneration,
+              cloudChangeGeneration == backoff.observation.cloudGeneration,
+              backoff.observation.meetingAuthorization(),
+              !backoff.recordingDeferred || MeetingCaptureCoordinator.hasActiveCaptureForCloudSync else {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(backoff.completedAt)
+        return elapsed >= 0 && elapsed < Self.uncleanRetryDelay(attempts: backoff.attempts)
     }
 
     func shouldRunPeriodicSynchronization(now: Date = Date()) -> Bool {
         guard !failureState.blocksPeriodicRetry else { return false }
-        guard let baseline = lastCleanReconcile else { return true }
+        guard let baseline = lastCleanReconcile else { return !isBackingOffUncleanReconcile(now: now) }
         let elapsed = now.timeIntervalSince(baseline.completedAt)
         guard elapsed >= 0, elapsed < Self.safetyFullPassInterval,
               cloudContainer != nil || conflictContexts != nil,
@@ -1368,6 +1457,9 @@ final class FullCloudSyncService: ObservableObject {
         }
         let savedVersion = pendingSaves.version
         let modelVersions = modelChanges.generations
+        // A shadow import no longer invalidates local capture, so mid-pass imports
+        // (start or completion) hold every key through this generation instead.
+        let cloudVersion = cloudChangeGeneration
         let initialProtectedIDs = MeetingCaptureCoordinator.cloudSyncProtectedMeetingIDs()
         let initialUnscopedCapture = MeetingCaptureCoordinator.hasUnscopedCaptureForCloudSync
         let fileCaptureAuthorization = MeetingCaptureCoordinator.captureCloudSyncAuthorization()
@@ -1439,7 +1531,7 @@ final class FullCloudSyncService: ObservableObject {
         // and meeting transcripts on every maintenance pass.
         let reviewed = try await engine.modelConflicts(local: cachedModelSnapshot, isTemporarilyUnavailable: { key in
             CloudModelCodec.entityName(for: key).map { self.unavailableModelEntities.contains($0) } == true
-                || !self.modelChanges.isCurrent(key: key, snapshot: modelVersions)
+                || !(self.modelChanges.isCurrent(key: key, snapshot: modelVersions) && cloudVersion == self.cloudChangeGeneration)
                 || !self.saveFence.isCurrent(key: key, snapshot: savedVersion)
         })
         guard accountVersion == accountGeneration, isAuthorized() else { throw CancellationError() }
@@ -1470,7 +1562,7 @@ final class FullCloudSyncService: ObservableObject {
         }
         // Routine acceptance must not choose an arbitrary local task version.
         let canReconcileAcceptances = !heldConflictKeys.contains { $0.hasPrefix("Todo/") }
-            && modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions)
+            && (modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions) && cloudVersion == cloudChangeGeneration)
             && saveFence.isCurrent(key: "Todo/", snapshot: savedVersion)
             && !unavailableModelEntities.contains("Todo")
         if canReconcileAcceptances {
@@ -1514,7 +1606,7 @@ final class FullCloudSyncService: ObservableObject {
             isAuthorized() && modelSourceFence.isCurrent(key: "MeetingRecord/", snapshot: savedVersion)
         }
         func isKeyCurrent(_ key: String) -> Bool {
-            self.modelChanges.isCurrent(key: key, snapshot: modelVersions)
+            (self.modelChanges.isCurrent(key: key, snapshot: modelVersions) && cloudVersion == self.cloudChangeGeneration)
                 && self.saveFence.isCurrent(key: key, snapshot: savedVersion)
                 && !(CloudModelCodec.entityName(for: key).map { self.unavailableModelEntities.contains($0) } ?? false)
                 && (!RoutineStore.isCloudRecordKey(key) || routineGeneration == routineStore.changeGeneration)
@@ -1527,7 +1619,7 @@ final class FullCloudSyncService: ObservableObject {
                 let dependencyScope = currentFileScope()
                 if dependencyScope.deletedMeetingIDs.contains(id), files[key] != nil { return true }
                 return fileInventoryUnavailable || meetingGraphChanged
-                    || !self.modelChanges.isCurrent(key: "MeetingRecord/", snapshot: modelVersions)
+                    || !(self.modelChanges.isCurrent(key: "MeetingRecord/", snapshot: modelVersions) && cloudVersion == self.cloudChangeGeneration)
                     || !self.saveFence.isCurrent(key: "MeetingRecord/", snapshot: savedVersion)
                     || fileInventory.unavailableMeetingIDs.contains(id) || runtimeUnavailableFileIDs.contains(id)
                     || !dependencyScope.authorizes(id, isFenced: fileInventory.fencedMeetingIDs.contains(id))
@@ -1565,7 +1657,7 @@ final class FullCloudSyncService: ObservableObject {
                FullCloudSyncProgress.tasksRestored(completedInventory: engine.didCompleteInventory,
                    heldKeys: heldConflictKeys.union(engine.deferredKeys), unavailableEntities: unavailableModelEntities,
                    isCurrent: {
-                       modelChanges.isCurrent(key: $0, snapshot: modelVersions)
+                       (modelChanges.isCurrent(key: $0, snapshot: modelVersions) && cloudVersion == cloudChangeGeneration)
                            && saveFence.isCurrent(key: $0, snapshot: savedVersion)
                    }) {
                 hasFinishedTaskRestore = true
@@ -1664,7 +1756,7 @@ final class FullCloudSyncService: ObservableObject {
             }
             restored += 1
         })
-        if canReconcileAcceptances, modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions),
+        if canReconcileAcceptances, (modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions) && cloudVersion == cloudChangeGeneration),
            saveFence.isCurrent(key: "Todo/", snapshot: savedVersion) {
             var acceptanceContext = app
             if restoredTodoRecords {
@@ -1675,7 +1767,7 @@ final class FullCloudSyncService: ObservableObject {
                 fresh.autosaveEnabled = false
                 let tasks = try CloudModelCodec.capture(app: fresh, email: email, meeting: meeting, entities: ["Todo"])
                 if tasks.conflictingKeys.isEmpty,
-                   modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions),
+                   (modelChanges.isCurrent(key: "Todo/", snapshot: modelVersions) && cloudVersion == cloudChangeGeneration),
                    saveFence.isCurrent(key: "Todo/", snapshot: savedVersion) {
                     taskAggregateDigest = tasks.taskAggregateDigest
                     acceptanceContext = fresh
@@ -1777,10 +1869,16 @@ final class FullCloudSyncService: ObservableObject {
         }
     }
 
-    private func recordCloudImportCompletion() {
+    private func recordCloudImportCompletion(fromLegacyStore: Bool) {
         cloudChangeGeneration &+= 1
-        modelDataDirty = true
-        modelChanges.invalidateAll(cache: modelCaptureCache)
+        if fromLegacyStore {
+            // The legacy mirror feeds local capture through `captureMain`.
+            modelDataDirty = true
+            modelChanges.invalidateAll(cache: modelCaptureCache)
+        }
+        // A shadow import only adds cloud revisions; no local row or captured
+        // payload changed. The reconcile pass and conflict-review fences compare
+        // `cloudChangeGeneration` instead, so a mid-pass import still holds keys.
         if synchronizing { rerunForLocalSave = true }
         schedule()
     }
@@ -1790,6 +1888,8 @@ final class FullCloudSyncService: ObservableObject {
               let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
                 as? NSPersistentCloudKitContainer.Event,
               event.storeIdentifier == shadowStoreID || event.storeIdentifier == legacyStoreID else { return }
+        // Any transport event may end a persisting failure; retry promptly.
+        uncleanBackoff = nil
         let store: FullCloudSyncFailureState.Store = event.storeIdentifier == shadowStoreID ? .appData : .legacy
         let eventType: FullCloudSyncFailureState.Event
         switch event.type {
@@ -1826,7 +1926,7 @@ final class FullCloudSyncService: ObservableObject {
         } else if event.type == .import {
             if event.storeIdentifier == shadowStoreID { shadowImported = true }
             if event.storeIdentifier == legacyStoreID { legacyImported = true }
-            recordCloudImportCompletion()
+            recordCloudImportCompletion(fromLegacyStore: event.storeIdentifier == legacyStoreID)
         }
     }
 
