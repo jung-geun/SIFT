@@ -183,6 +183,15 @@
       ]
     },
     "1.0.18": {
+      "summary": "Abbiamo migliorato l'elenco delle attività e le indicazioni su iCloud, il ripristino dell'archivio riunioni e l'avanzamento del riordino IA.",
+      "details": [
+        "La conferma per archiviare tutti i dati idonei su iCloud appare in un foglio scorrevole, con meno dettagli di errore superflui.",
+        "Le modifiche iCloud simultanee vengono unite campo per campo e i percorsi dei file sincronizzati vengono normalizzati.",
+        "La ricerca di attività ed email resta disponibile mentre l'archivio riunioni è bloccato; si riapre dopo lo sblocco.",
+        "Abbiamo migliorato il progresso della priorità IA e la valutazione delle scadenze, oltre agli editor e al layout orizzontale."
+      ]
+    },
+    "1.0.19": {
       "summary": "Lista attività, iCloud e recupero dell'archivio riunioni sono stati rifiniti; aggiunte la trascrizione dal vivo per riunione e letture Gmail più sicure e limitate.",
       "details": [
         "Il numero di attività in corso è visibile e le attività completate vengono conservate indipendentemente dalle dimensioni del database. I promemoria vengono riprogrammati solo quando cambiano dati pertinenti.",

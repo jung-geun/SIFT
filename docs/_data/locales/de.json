@@ -183,6 +183,15 @@
       ]
     },
     "1.0.18": {
+      "summary": "Wir haben Aufgabenliste und iCloud-Hinweise sowie die Wiederherstellung des Meeting-Speichers und den Fortschritt der KI-Sortierung verbessert.",
+      "details": [
+        "Die Zustimmung zur vollständigen iCloud-Speicherung erscheint in einem scrollbaren Blatt; unnötige Fehlerdetails wurden reduziert.",
+        "Gleichzeitige iCloud-Änderungen werden feldweise zusammengeführt und synchronisierte Dateipfade normalisiert.",
+        "Aufgaben- und E-Mail-Suche bleiben bei gesperrtem Meeting-Speicher verfügbar; nach dem Entsperren wird der Speicher erneut geöffnet.",
+        "Fortschritt der KI-Priorisierung und Fälligkeitsbewertung wurden verbessert; auch Editor und Querformatlayout wurden überarbeitet."
+      ]
+    },
+    "1.0.19": {
       "summary": "Aufgabenliste, iCloud und Wiederherstellung des Meeting-Speichers wurden verfeinert; Live-Transkription pro Meeting sowie sicherere, begrenzte Gmail-Abrufe wurden hinzugefügt.",
       "details": [
         "Die Anzahl aktiver Aufgaben wird angezeigt, und erledigte Aufgaben bleiben unabhängig von der Datenbankgröße erhalten. Erinnerungen werden nur bei relevanten Aufgabenänderungen neu geplant.",

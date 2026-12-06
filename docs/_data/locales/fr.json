@@ -183,6 +183,15 @@
       ]
     },
     "1.0.18": {
+      "summary": "Nous avons amélioré la liste des tâches et les indications iCloud, la récupération du stockage des réunions et le suivi du tri par IA.",
+      "details": [
+        "La confirmation du stockage complet dans iCloud s’affiche dans une feuille défilante, avec moins de détails d’erreur superflus.",
+        "Les modifications iCloud simultanées sont fusionnées champ par champ et les chemins de fichiers synchronisés sont normalisés.",
+        "La recherche de tâches et d’e-mails reste disponible lorsque le stockage des réunions est verrouillé ; il se rouvre après déverrouillage.",
+        "La progression du tri par IA et l’évaluation des échéances sont améliorées ; les éditeurs et l’affichage paysage ont aussi été ajustés."
+      ]
+    },
+    "1.0.19": {
       "summary": "La liste de tâches, iCloud et la récupération du stockage des réunions ont été affinés ; la transcription en direct par réunion et des lectures Gmail plus sûres et plafonnées ont été ajoutées.",
       "details": [
         "Le nombre de tâches en cours est affiché et les tâches terminées sont conservées quelle que soit la taille de la base. Les rappels ne sont reprogrammés qu’en cas de changement pertinent.",

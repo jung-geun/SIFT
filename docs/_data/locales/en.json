@@ -183,6 +183,15 @@
       ]
     },
     "1.0.18": {
+      "summary": "Refined the to-do list and iCloud guidance, and improved meeting-store recovery and live AI prioritization.",
+      "details": [
+        "Full iCloud-storage consent now appears in a scrollable sheet, with fewer unnecessary error details.",
+        "Concurrent iCloud edits merge field by field, and synced file paths are normalized.",
+        "Task and mail search remain available while the meeting store is locked; the store reopens after unlock.",
+        "AI prioritization now shows progress and clearer due-date scoring; editors and landscape layout are refined."
+      ]
+    },
+    "1.0.19": {
       "summary": "Refined the to-do list, iCloud and meeting-store recovery; added per-meeting live transcription and safer, rate-limited Gmail reads.",
       "details": [
         "Active task counts are visible, and completed to-dos are kept regardless of database size. Reminders are rescheduled only when relevant task data changes.",

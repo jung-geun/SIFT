@@ -183,6 +183,15 @@
       ]
     },
     "1.0.18": {
+      "summary": "Mejoramos la lista de tareas y la información de iCloud, la recuperación del almacenamiento de reuniones y el progreso de la organización con IA.",
+      "details": [
+        "La confirmación para guardar todos los datos compatibles en iCloud aparece en una hoja desplazable, con menos detalles de error innecesarios.",
+        "Los cambios simultáneos de iCloud se combinan campo por campo y se normalizan las rutas de los archivos sincronizados.",
+        "La búsqueda de tareas y correos sigue disponible mientras el almacenamiento de reuniones está bloqueado; se vuelve a abrir al desbloquearlo.",
+        "Mejoramos el progreso de la priorización con IA y la puntuación de vencimientos, además de los editores y el diseño horizontal."
+      ]
+    },
+    "1.0.19": {
       "summary": "Se pulieron la lista de tareas, iCloud y la recuperación del almacenamiento de reuniones; se añadieron la transcripción en vivo por reunión y lecturas de Gmail más seguras y limitadas.",
       "details": [
         "Se muestra el número de tareas en curso y las tareas completadas se conservan sin importar el tamaño de la base de datos. Los recordatorios solo se reprograman cuando cambian datos relevantes.",
