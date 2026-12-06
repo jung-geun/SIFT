@@ -20,6 +20,14 @@ description: New features, improvements, and fixes in each version of SIFT.
 - Concurrent iCloud edits merge field by field, and synced file paths are normalized.
 - Task and mail search remain available while the meeting store is locked; the store reopens after unlock.
 - AI prioritization now shows progress and clearer due-date scoring; editors and landscape layout are refined.
+- Choose live transcription per meeting on the New Meeting card (off by default; your last choice is remembered). When it is off or unsupported, saved audio is transcribed after you stop, and long meetings stay responsive.
+- Completed to-dos are no longer deleted because of database size, and iCloud and mailbox checks do less redundant work.
+
+### Mail
+
+- Approval sheets no longer appear from automatic sync or app activation. Open a request from its capsule to approve it; devices with Face ID authenticate with Face ID or the device passcode.
+- Gmail inboxes are checked automatically every 10 minutes. Each app install reads at most 6 items per rolling 60 seconds across lists, bodies and connection checks, and automatic reads use only 4, leaving 2 slots for manual checks. The limit of 6 is the app's own, not a published Google IMAP limit. Manual checks in Settings skip the automatic 10-minute interval but still follow the per-minute cap.
+- An approved IMAP password stays in app memory for reconnects of the same account, so the keychain approval prompt is not repeated. It is discarded on disconnect, account change or a permanent login rejection, and idle sessions are kept alive with a NOOP every 240 seconds.
 
 <a id="version-1-0-17"></a>
 ## 1.0.17

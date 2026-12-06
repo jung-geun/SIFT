@@ -183,13 +183,13 @@
       ]
     },
     "1.0.18": {
-      "summary": "Mejoramos la lista de tareas y la información de iCloud, la recuperación del almacenamiento de reuniones y el progreso de la organización con IA.",
+      "summary": "Se pulieron la lista de tareas, iCloud y la recuperación del almacenamiento de reuniones; se añadieron la transcripción en vivo por reunión y lecturas de Gmail más seguras y limitadas.",
       "details": [
-        "Ahora se muestra el número de tareas en curso y los recordatorios solo se reprograman cuando cambian datos relevantes.",
-        "La confirmación para guardar todos los datos compatibles en iCloud aparece en una hoja desplazable, con menos detalles de error innecesarios.",
-        "Los cambios simultáneos de iCloud se combinan campo por campo y se normalizan las rutas de los archivos sincronizados.",
-        "La búsqueda de tareas y correos sigue disponible mientras el almacenamiento de reuniones está bloqueado; se vuelve a abrir al desbloquearlo.",
-        "Mejoramos el progreso de la priorización con IA y la puntuación de vencimientos, además de los editores y el diseño horizontal."
+        "Se muestra el número de tareas en curso y las tareas completadas se conservan sin importar el tamaño de la base de datos. Los recordatorios solo se reprograman cuando cambian datos relevantes.",
+        "Los cambios simultáneos de iCloud se combinan campo por campo y la confirmación de almacenamiento completo aparece en una hoja desplazable. iCloud y el buzón repiten menos trabajo innecesario.",
+        "La transcripción en vivo se elige por reunión en la tarjeta Nueva reunión. Si está desactivada, el audio guardado se transcribe al detener y las reuniones largas siguen fluidas.",
+        "La búsqueda de tareas y correos funciona con el almacenamiento de reuniones bloqueado. La priorización con IA muestra el progreso y una puntuación de vencimiento más clara; se mejoraron los editores y el diseño horizontal.",
+        "La aprobación del correo ya no aparece sola; se aprueba desde la cápsula de solicitud. La contraseña IMAP aprobada se reutiliza durante la sesión. Gmail se revisa cada 10 minutos, con un máximo de 6 lecturas por minuto y por instalación."
       ]
     }
   }

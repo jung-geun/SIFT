@@ -20,6 +20,14 @@ description: Neue Funktionen, Verbesserungen und Fehlerbehebungen in den einzeln
 - Gleichzeitige iCloud-Änderungen werden feldweise zusammengeführt und synchronisierte Dateipfade normalisiert.
 - Aufgaben- und E-Mail-Suche bleiben bei gesperrtem Meeting-Speicher verfügbar; nach dem Entsperren wird der Speicher erneut geöffnet.
 - Fortschritt der KI-Priorisierung und Fälligkeitsbewertung wurden verbessert; auch Editor und Querformatlayout wurden überarbeitet.
+- Die Live-Transkription lässt sich pro Meeting auf der Karte „Neues Meeting“ wählen (standardmäßig aus; die letzte Auswahl bleibt erhalten). Ist sie aus oder nicht unterstützt, wird das gespeicherte Audio nach dem Stopp transkribiert, und lange Meetings bleiben flüssig.
+- Erledigte Aufgaben werden nicht mehr wegen der Datenbankgröße gelöscht, und iCloud- sowie Postfachprüfungen erledigen weniger doppelte Arbeit.
+
+### E-Mail
+
+- Freigabeblätter erscheinen nicht mehr durch automatische Synchronisierung oder App-Aktivierung. Öffnen Sie eine Anfrage in ihrer Kapsel, um sie freizugeben; Geräte mit Face ID authentifizieren mit Face ID oder dem Gerätecode.
+- Gmail-Postfächer werden automatisch alle 10 Minuten geprüft. Jede App-Installation liest höchstens 6 Elemente pro gleitenden 60 Sekunden für Listen, Inhalte und Verbindungsprüfungen; automatische Abrufe nutzen nur 4 und lassen 2 Plätze für manuelle Abrufe frei. Die Grenze von 6 ist ein App-eigenes Limit, kein veröffentlichtes Google-IMAP-Limit. Manuelle Prüfungen in den Einstellungen umgehen das automatische 10-Minuten-Intervall, folgen aber dem Limit pro Minute.
+- Ein freigegebenes IMAP-Passwort bleibt für erneute Verbindungen desselben Kontos im App-Speicher, damit die Schlüsselbund-Freigabe nicht wiederholt wird. Es wird beim Trennen, bei Kontowechsel oder dauerhafter Anmeldeablehnung verworfen; inaktive Sitzungen werden alle 240 Sekunden mit NOOP aktiv gehalten.
 
 <a id="version-1-0-17"></a>
 ## 1.0.17

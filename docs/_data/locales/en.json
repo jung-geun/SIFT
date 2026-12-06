@@ -183,13 +183,13 @@
       ]
     },
     "1.0.18": {
-      "summary": "Refined the to-do list and iCloud guidance, and improved meeting-store recovery and live AI prioritization.",
+      "summary": "Refined the to-do list, iCloud and meeting-store recovery; added per-meeting live transcription and safer, rate-limited Gmail reads.",
       "details": [
-        "Active task counts are visible, and reminders are rescheduled only when relevant task data changes.",
-        "Full iCloud-storage consent now appears in a scrollable sheet, with fewer unnecessary error details.",
-        "Concurrent iCloud edits merge field by field, and synced file paths are normalized.",
-        "Task and mail search remain available while the meeting store is locked; the store reopens after unlock.",
-        "AI prioritization now shows progress and clearer due-date scoring; editors and landscape layout are refined."
+        "Active task counts are visible, and completed to-dos are kept regardless of database size. Reminders are rescheduled only when relevant task data changes.",
+        "Concurrent iCloud edits merge field by field, and full-storage consent appears in a scrollable sheet. iCloud and mailbox checks do less redundant work.",
+        "Choose live transcription per meeting on the New Meeting card. When it is off, saved audio is transcribed after you stop, and long meetings stay responsive.",
+        "Task and mail search work while the meeting store is locked. AI prioritization shows progress and clearer due-date scoring; editors and landscape layout are refined.",
+        "Mail approval no longer pops up automatically; approve from the request capsule. An approved IMAP password is reused during the session. Gmail checks run every 10 minutes, capped at 6 reads per minute per install."
       ]
     }
   }

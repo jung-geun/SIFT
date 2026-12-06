@@ -20,6 +20,14 @@ description: Nuove funzioni, miglioramenti e correzioni di ogni versione di SIFT
 - Le modifiche iCloud simultanee vengono unite campo per campo e i percorsi dei file sincronizzati vengono normalizzati.
 - La ricerca di attività ed email resta disponibile mentre l'archivio riunioni è bloccato; si riapre dopo lo sblocco.
 - Sono stati migliorati il progresso della priorità IA e la valutazione delle scadenze, oltre agli editor e al layout orizzontale.
+- La trascrizione dal vivo si sceglie per riunione nella scheda Nuova riunione (disattivata per impostazione predefinita; l'ultima scelta viene ricordata). Se è disattivata o non supportata, l'audio salvato viene trascritto dopo lo stop e le riunioni lunghe restano fluide.
+- Le attività completate non vengono più eliminate in base alle dimensioni del database, e iCloud e la casella email ripetono meno lavoro inutile.
+
+### Email
+
+- I fogli di approvazione non compaiono più con la sincronizzazione automatica o l'attivazione dell'app. Apri la richiesta dalla sua capsula per approvarla; i dispositivi con Face ID si autenticano con Face ID o con il codice del dispositivo.
+- Le caselle Gmail vengono controllate automaticamente ogni 10 minuti. Ogni installazione dell'app legge al massimo 6 elementi per finestra mobile di 60 secondi tra elenchi, corpi e verifiche di connessione; le letture automatiche ne usano solo 4 e lasciano 2 posti alle consultazioni manuali. Il limite di 6 è proprio dell'app, non un limite IMAP pubblicato da Google. Le consultazioni manuali in Impostazioni saltano l'intervallo automatico di 10 minuti ma rispettano il tetto al minuto.
+- Una password IMAP approvata resta nella memoria dell'app per le riconnessioni dello stesso account, così la richiesta di approvazione del portachiavi non si ripete. Viene eliminata alla disconnessione, al cambio di account o dopo un rifiuto definitivo del login, e le sessioni inattive restano attive con NOOP ogni 240 secondi.
 
 <a id="version-1-0-17"></a>
 ## 1.0.17

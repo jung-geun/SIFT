@@ -183,13 +183,13 @@
       ]
     },
     "1.0.18": {
-      "summary": "Wir haben Aufgabenliste und iCloud-Hinweise sowie die Wiederherstellung des Meeting-Speichers und den Fortschritt der KI-Sortierung verbessert.",
+      "summary": "Aufgabenliste, iCloud und Wiederherstellung des Meeting-Speichers wurden verfeinert; Live-Transkription pro Meeting sowie sicherere, begrenzte Gmail-Abrufe wurden hinzugefügt.",
       "details": [
-        "Die Anzahl aktiver Aufgaben wird angezeigt; Erinnerungen werden nur bei relevanten Aufgabenänderungen neu geplant.",
-        "Die Zustimmung zur vollständigen iCloud-Speicherung erscheint in einem scrollbaren Blatt; unnötige Fehlerdetails wurden reduziert.",
-        "Gleichzeitige iCloud-Änderungen werden feldweise zusammengeführt und synchronisierte Dateipfade normalisiert.",
-        "Aufgaben- und E-Mail-Suche bleiben bei gesperrtem Meeting-Speicher verfügbar; nach dem Entsperren wird der Speicher erneut geöffnet.",
-        "Fortschritt der KI-Priorisierung und Fälligkeitsbewertung wurden verbessert; auch Editor und Querformatlayout wurden überarbeitet."
+        "Die Anzahl aktiver Aufgaben wird angezeigt, und erledigte Aufgaben bleiben unabhängig von der Datenbankgröße erhalten. Erinnerungen werden nur bei relevanten Aufgabenänderungen neu geplant.",
+        "Gleichzeitige iCloud-Änderungen werden feldweise zusammengeführt, und die Zustimmung zur vollständigen Speicherung erscheint in einem scrollbaren Blatt. iCloud- und Postfachprüfungen erledigen weniger doppelte Arbeit.",
+        "Die Live-Transkription lässt sich pro Meeting auf der Karte „Neues Meeting“ wählen. Ist sie aus, wird das gespeicherte Audio nach dem Stopp transkribiert, und lange Meetings bleiben flüssig.",
+        "Aufgaben- und E-Mail-Suche funktionieren bei gesperrtem Meeting-Speicher. Die KI-Priorisierung zeigt Fortschritt und klarere Fälligkeitsbewertung; Editoren und Querformat wurden überarbeitet.",
+        "Die E-Mail-Freigabe erscheint nicht mehr automatisch; sie wird über die Anfragekapsel bestätigt. Ein freigegebenes IMAP-Passwort wird während der Sitzung wiederverwendet. Gmail wird alle 10 Minuten geprüft, höchstens 6 Abrufe pro Minute und Installation."
       ]
     }
   }

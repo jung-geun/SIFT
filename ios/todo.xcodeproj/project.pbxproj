@@ -571,7 +571,7 @@
 				CODE_SIGN_ENTITLEMENTS = todo/todo.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "todo/todo-macCatalyst.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -620,7 +620,7 @@
 				CODE_SIGN_ENTITLEMENTS = todo/todo.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "todo/todo-macCatalyst.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -886,7 +886,7 @@
 				CODE_SIGN_ENTITLEMENTS = todo/todo.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "todo/todo-macCatalyst.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -934,7 +934,7 @@
 				CODE_SIGN_ENTITLEMENTS = todo/todo.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "todo/todo-macCatalyst.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1191,7 +1191,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RecordingActivityExtension/Info.plist;
@@ -1221,7 +1221,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RecordingActivityExtension/Info.plist;
@@ -1251,7 +1251,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RecordingActivityExtension/Info.plist;
@@ -1282,7 +1282,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = VQXGRP23X5;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RecordingActivityExtension/Info.plist;

@@ -20,6 +20,14 @@ description: Nouvelles fonctions, améliorations et corrections de SIFT, version
 - Les modifications iCloud simultanées sont fusionnées champ par champ et les chemins de fichiers synchronisés sont normalisés.
 - La recherche de tâches et d’e-mails reste disponible lorsque le stockage des réunions est verrouillé ; il se rouvre après déverrouillage.
 - La progression du tri par IA et l’évaluation des échéances sont améliorées ; les éditeurs et l’affichage paysage ont aussi été ajustés.
+- La transcription en direct se choisit par réunion sur la carte Nouvelle réunion (désactivée par défaut ; le dernier choix est mémorisé). Si elle est désactivée ou non prise en charge, l’audio enregistré est transcrit après l’arrêt et les longues réunions restent fluides.
+- Les tâches terminées ne sont plus supprimées à cause de la taille de la base, et iCloud et la boîte mail refont moins de travail inutile.
+
+### E-mail
+
+- Les feuilles d’approbation n’apparaissent plus lors d’une synchronisation automatique ou de l’activation de l’app. Ouvrez la demande depuis sa capsule pour l’approuver ; les appareils compatibles Face ID s’authentifient avec Face ID ou le code de l’appareil.
+- Les boîtes Gmail sont vérifiées automatiquement toutes les 10 minutes. Chaque installation de l’app lit au plus 6 éléments par fenêtre glissante de 60 secondes pour les listes, les corps et les vérifications de connexion ; les lectures automatiques n’en utilisent que 4 et laissent 2 places aux consultations manuelles. La limite de 6 est propre à l’app, pas une limite IMAP publiée par Google. Les consultations manuelles dans Réglages contournent l’intervalle automatique de 10 minutes mais respectent le plafond par minute.
+- Un mot de passe IMAP approuvé reste en mémoire de l’app pour les reconnexions du même compte, afin que la demande d’approbation du trousseau ne soit pas répétée. Il est supprimé à la déconnexion, au changement de compte ou en cas de refus de connexion définitif, et les sessions inactives restent actives avec un NOOP toutes les 240 secondes.
 
 <a id="version-1-0-17"></a>
 ## 1.0.17
