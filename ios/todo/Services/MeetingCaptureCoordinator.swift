@@ -49,49 +49,214 @@ struct MeetingLiveTranscriptRow: Identifiable, Equatable {
 }
 
 /// Derives display-only labels from the covered prefix without rewriting raw
-/// transcript entries. Cache keys include speaker evidence, not text finality:
-/// fixed text can still acquire labels as the live timeline advances.
+/// transcript entries. Rows are cached per entry and only entries whose text,
+/// coverage or overlapping speaker evidence can have changed are rebuilt, so the
+/// cost of an update follows the changed tail, not the meeting length.
 struct MeetingLiveTranscriptRowBuilder {
-    private var cache: [String: (entry: LiveTranscriptEntry, coverage: Int64, intervals: [MeetingSpeakerInterval], rows: [MeetingLiveTranscriptRow])] = [:]
+    struct Update: Equatable {
+        let rows: [MeetingLiveTranscriptRow]
+        /// First row index that differs from the previous update; nil when unchanged.
+        let firstChangedRow: Int?
+    }
 
+    private var entries = [LiveTranscriptEntry]()
+    private var entryEndPrefixMaxMs = [Int64]()
+    private var entryRows = [[MeetingLiveTranscriptRow]]()
+    private var entryRowStart = [Int]()
+    private var rows = [MeetingLiveTranscriptRow]()
+
+    private var hasTimeline = false
+    private var sessionID: UUID?
+    private var revision: UInt64 = 0
+    private var coverage: Int64 = 0
+    private var closedCount = 0
+    private var sortedClosed = [MeetingSpeakerInterval]()
+    private var prefixMaxClosedEnd = [Int64]()
+    private var sortedOpen = [MeetingSpeakerInterval]()
+
+    /// Arbitrary entry arrays: unchanged leading entries are found by comparison.
     mutating func rows(
         for entries: [LiveTranscriptEntry],
         timeline: MeetingLiveSpeakerTimeline?
     ) -> [MeetingLiveTranscriptRow] {
-        guard let timeline else {
-            // Without live speaker evidence every row is simply the raw entry.
-            cache = [:]
-            return entries.map {
-                MeetingLiveTranscriptRow(id: $0.id, startMs: $0.startMs, endMs: $0.endMs, text: $0.text, speakerIDs: [])
+        var first = 0
+        let shared = min(entries.count, self.entries.count)
+        while first < shared, entries[first] == self.entries[first] { first += 1 }
+        let changedFrom = first == entries.count && entries.count == self.entries.count ? nil : first
+        return update(entries: entries, changedFrom: changedFrom, timeline: timeline).rows
+    }
+
+    /// `changedFrom` is the first entry index that may differ from the previous
+    /// call (nil when entries are unchanged); earlier entries must be identical.
+    mutating func update(
+        entries newEntries: [LiveTranscriptEntry],
+        changedFrom: Int?,
+        timeline: MeetingLiveSpeakerTimeline?
+    ) -> Update {
+        var dirty = min(changedFrom ?? newEntries.count, newEntries.count, entries.count)
+        entries = newEntries
+        entryEndPrefixMaxMs.removeSubrange(min(dirty, entryEndPrefixMaxMs.count)...)
+        var maximum = dirty > 0 ? entryEndPrefixMaxMs[dirty - 1] : Int64.min
+        for entry in newEntries[dirty...] {
+            maximum = max(maximum, entry.endMs)
+            entryEndPrefixMaxMs.append(maximum)
+        }
+
+        if let timeline {
+            if !hasTimeline || sessionID != timeline.sessionID {
+                rebuildSpeakerIndex(timeline)
+                dirty = 0
+            } else if timeline.revision != revision {
+                if timeline.revision == revision &+ 1, timeline.intervals.count >= closedCount {
+                    if let changed = applySpeakerChange(timeline) {
+                        dirty = min(dirty, firstEntry(endingAfterSample: changed))
+                    }
+                } else {
+                    rebuildSpeakerIndex(timeline)
+                    dirty = 0
+                }
+            }
+            if timeline.coveredThroughSample != coverage {
+                dirty = min(dirty, firstEntry(endingAfterSample: min(coverage, timeline.coveredThroughSample)))
+                coverage = timeline.coveredThroughSample
+            }
+        } else if hasTimeline {
+            hasTimeline = false
+            sessionID = nil
+            sortedClosed.removeAll()
+            prefixMaxClosedEnd.removeAll()
+            sortedOpen.removeAll()
+            closedCount = 0
+            dirty = 0
+        }
+
+        let keptRows = dirty < entryRowStart.count ? entryRowStart[dirty] : rows.count
+        entryRows.removeSubrange(min(dirty, entryRows.count)...)
+        entryRowStart.removeSubrange(min(dirty, entryRowStart.count)...)
+        var tail = [MeetingLiveTranscriptRow]()
+        for entry in newEntries[dirty...] {
+            let built = rows(for: entry, timeline: timeline)
+            entryRowStart.append(keptRows + tail.count)
+            entryRows.append(built)
+            tail.append(contentsOf: built)
+        }
+        var firstChanged: Int?
+        for (offset, row) in tail.enumerated() where keptRows + offset >= rows.count || rows[keptRows + offset] != row {
+            firstChanged = keptRows + offset
+            break
+        }
+        if firstChanged == nil, keptRows + tail.count != rows.count { firstChanged = keptRows + tail.count }
+        if firstChanged != nil {
+            rows.removeSubrange(keptRows...)
+            rows.append(contentsOf: tail)
+        }
+        return Update(rows: rows, firstChangedRow: firstChanged)
+    }
+
+    private func rows(for entry: LiveTranscriptEntry, timeline: MeetingLiveSpeakerTimeline?) -> [MeetingLiveTranscriptRow] {
+        guard timeline != nil else {
+            return [MeetingLiveTranscriptRow(id: entry.id, startMs: entry.startMs, endMs: entry.endMs,
+                                             text: entry.text, speakerIDs: [])]
+        }
+        let start = entry.startMs * MeetingSpeakerAlignment.samplesPerMillisecond
+        let end = entry.endMs * MeetingSpeakerAlignment.samplesPerMillisecond
+        return Self.rows(for: entry, intervals: relevantIntervals(from: start, to: end), coverage: min(coverage, end))
+    }
+
+    /// First entry whose end lies after `sample`; only those can see a change there.
+    private func firstEntry(endingAfterSample sample: Int64) -> Int {
+        var low = 0
+        var high = entryEndPrefixMaxMs.count
+        while low < high {
+            let middle = (low + high) / 2
+            if entryEndPrefixMaxMs[middle] * MeetingSpeakerAlignment.samplesPerMillisecond > sample {
+                high = middle
+            } else {
+                low = middle + 1
             }
         }
-        let coverage = timeline.coveredThroughSample
-        let intervals = timeline.activeIntervals
-        var next: [String: (entry: LiveTranscriptEntry, coverage: Int64, intervals: [MeetingSpeakerInterval], rows: [MeetingLiveTranscriptRow])] = [:]
-        var rows: [MeetingLiveTranscriptRow] = []
-        for entry in entries {
-            let start = entry.startMs * MeetingSpeakerAlignment.samplesPerMillisecond
-            let end = entry.endMs * MeetingSpeakerAlignment.samplesPerMillisecond
-            // An open interval growing beyond this entry cannot change its label.
-            let relevant = intervals.compactMap { interval -> MeetingSpeakerInterval? in
-                let lower = max(start, interval.startSample)
-                let upper = min(end, interval.endSample)
-                guard upper > lower else { return nil }
-                return MeetingSpeakerInterval(speakerID: interval.speakerID, startSample: lower, endSample: upper)
+        return low
+    }
+
+    private mutating func rebuildSpeakerIndex(_ timeline: MeetingLiveSpeakerTimeline) {
+        hasTimeline = true
+        sessionID = timeline.sessionID
+        revision = timeline.revision
+        coverage = timeline.coveredThroughSample
+        sortedClosed = timeline.intervals.sorted(by: Self.precedes)
+        closedCount = timeline.intervals.count
+        sortedOpen = timeline.openIntervals.sorted(by: Self.precedes)
+        rebuildClosedPrefix(from: 0)
+    }
+
+    /// Applies one appended update; returns the earliest sample it may affect.
+    private mutating func applySpeakerChange(_ timeline: MeetingLiveSpeakerTimeline) -> Int64? {
+        revision = timeline.revision
+        var firstInsert = Int.max
+        for interval in timeline.intervals[closedCount...] {
+            var low = 0
+            var high = sortedClosed.count
+            while low < high {
+                let middle = (low + high) / 2
+                if Self.precedes(sortedClosed[middle], interval) { low = middle + 1 } else { high = middle }
             }
-            let entryCoverage = min(coverage, end)
-            if let cached = cache[entry.id], cached.entry == entry,
-               cached.coverage == entryCoverage, cached.intervals == relevant {
-                next[entry.id] = cached
-                rows.append(contentsOf: cached.rows)
-                continue
-            }
-            let entryRows = Self.rows(for: entry, intervals: relevant, coverage: entryCoverage)
-            next[entry.id] = (entry, entryCoverage, relevant, entryRows)
-            rows.append(contentsOf: entryRows)
+            sortedClosed.insert(interval, at: low)
+            firstInsert = min(firstInsert, low)
         }
-        cache = next
-        return rows
+        closedCount = timeline.intervals.count
+        if firstInsert != .max { rebuildClosedPrefix(from: firstInsert) }
+        sortedOpen = timeline.openIntervals.sorted(by: Self.precedes)
+        return timeline.lastChangeStartSample
+    }
+
+    private mutating func rebuildClosedPrefix(from start: Int) {
+        prefixMaxClosedEnd.removeSubrange(min(start, prefixMaxClosedEnd.count)...)
+        var maximum = start > 0 ? prefixMaxClosedEnd[start - 1] : Int64.min
+        for interval in sortedClosed[start...] {
+            maximum = max(maximum, interval.endSample)
+            prefixMaxClosedEnd.append(maximum)
+        }
+    }
+
+    private static func precedes(_ lhs: MeetingSpeakerInterval, _ rhs: MeetingSpeakerInterval) -> Bool {
+        (lhs.startSample, lhs.endSample, lhs.speakerID) < (rhs.startSample, rhs.endSample, rhs.speakerID)
+    }
+
+    /// Overlapping intervals clipped to the range, in (start, end, speaker) order
+    /// of the unclipped intervals across closed and open evidence.
+    private func relevantIntervals(from start: Int64, to end: Int64) -> [MeetingSpeakerInterval] {
+        var low = 0
+        var high = prefixMaxClosedEnd.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if prefixMaxClosedEnd[mid] > start { high = mid } else { low = mid + 1 }
+        }
+        var closed = sortedClosed[low...].makeIterator()
+        var open = sortedOpen.makeIterator()
+        // Both sources are sorted by start, so each scan stops at the range end.
+        func nextOverlap(_ iterator: inout some IteratorProtocol<MeetingSpeakerInterval>) -> MeetingSpeakerInterval? {
+            while let interval = iterator.next(), interval.startSample < end {
+                if min(end, interval.endSample) > max(start, interval.startSample) { return interval }
+            }
+            return nil
+        }
+        var relevant = [MeetingSpeakerInterval]()
+        var nextClosed = nextOverlap(&closed)
+        var nextOpen = nextOverlap(&open)
+        while let interval = Self.earlier(nextClosed, nextOpen) {
+            relevant.append(MeetingSpeakerInterval(
+                speakerID: interval.speakerID,
+                startSample: max(start, interval.startSample),
+                endSample: min(end, interval.endSample)))
+            if interval == nextClosed { nextClosed = nextOverlap(&closed) } else { nextOpen = nextOverlap(&open) }
+        }
+        return relevant
+    }
+
+    private static func earlier(_ lhs: MeetingSpeakerInterval?, _ rhs: MeetingSpeakerInterval?) -> MeetingSpeakerInterval? {
+        guard let lhs else { return rhs }
+        guard let rhs else { return lhs }
+        return precedes(rhs, lhs) ? rhs : lhs
     }
 
     private static func rows(
@@ -141,6 +306,28 @@ struct MeetingAppAudioSourceSnapshot: Identifiable, Equatable {
     let sourceKind: MeetingAudioTrackKind
     let sourceLabel: String?
     let state: MeetingAppAudioCapture.State
+}
+
+/// High-frequency live track snapshots, published apart from the coordinator so
+/// only views reading tracks re-render on each result or progress tick.
+@MainActor
+final class MeetingLiveTracksFeed: ObservableObject {
+    @Published fileprivate(set) var tracks: [MeetingLiveCaptureTrack] = []
+}
+
+/// Recording meter values that change about ten times per second while capturing.
+@MainActor
+final class MeetingRecordingMeter: ObservableObject {
+    @Published fileprivate(set) var elapsedMediaMs: Int64 = 0
+    @Published fileprivate(set) var activity: MeetingRecordingActivitySnapshot?
+    @Published fileprivate(set) var microphoneRMS = 0.0
+    @Published fileprivate(set) var appAudioRMS = 0.0
+
+    /// `@Published` notifies on every assignment, so skip unchanged values on the hot path.
+    fileprivate func setLevels(microphone: Double, appAudio: Double) {
+        if microphoneRMS != microphone { microphoneRMS = microphone }
+        if appAudioRMS != appAudio { appAudioRMS = appAudio }
+    }
 }
 
 @MainActor
@@ -441,14 +628,25 @@ final class MeetingCaptureCoordinator: ObservableObject {
             if status != oldValue { Self.refreshCloudSyncProtection() }
         }
     }
-    @Published private(set) var elapsedMediaMs: Int64 = 0
+    /// 10 Hz meter state lives in its own object so ticks re-render only the readout,
+    /// not every view that observes the coordinator.
+    let meter = MeetingRecordingMeter()
+    var elapsedMediaMs: Int64 { meter.elapsedMediaMs }
     @Published private(set) var failure: String?
-    @Published private(set) var recordedAudioSamples: Int64 = 0
-    @Published private(set) var recordedAudioPartCount = 0
+    /// Not published: no view reads these, and every publish re-renders all
+    /// observers of this coordinator.
+    private(set) var recordedAudioSamples: Int64 = 0
+    private(set) var recordedAudioPartCount = 0
     @Published private(set) var finalizationDetail = ""
-    @Published private(set) var liveTracks: [MeetingLiveCaptureTrack] = []
+    /// Track snapshots change several times per second while recording. They live
+    /// in a separate observable so only views reading them re-render, not every
+    /// observer of the coordinator.
+    let liveFeed = MeetingLiveTracksFeed()
+    var liveTracks: [MeetingLiveCaptureTrack] { liveFeed.tracks }
     @Published private(set) var appAudioSources: [MeetingAppAudioSourceSnapshot] = []
-    @Published private(set) var recordingActivity: MeetingRecordingActivitySnapshot?
+    var recordingActivity: MeetingRecordingActivitySnapshot? { meter.activity }
+    /// Changes only when a capture session starts or ends, unlike the per-tick activity snapshot.
+    @Published private(set) var recordingSessionID: String?
     enum LiveSpeakerPhase: Equatable {
         case inactive, preparing, waitingForInference, analyzing, stopped
     }
@@ -461,10 +659,12 @@ final class MeetingCaptureCoordinator: ObservableObject {
     @Published private(set) var microphoneRoutes = [MeetingMicrophoneRoute]()
     @Published private(set) var selectedMicrophoneRouteID: String?
     @Published private(set) var microphoneWarning: String?
-    @Published private(set) var microphoneAudioBufferCount: Int64 = 0
-    @Published private(set) var appAudioBufferCount: Int64 = 0
-    @Published private(set) var microphoneRMS = 0.0
-    @Published private(set) var appAudioRMS = 0.0
+    // Internal delivery counters advance on every 10 Hz meter tick; publishing them would
+    // re-render every coordinator observer at that rate.
+    private(set) var microphoneAudioBufferCount: Int64 = 0
+    private(set) var appAudioBufferCount: Int64 = 0
+    var microphoneRMS: Double { meter.microphoneRMS }
+    var appAudioRMS: Double { meter.appAudioRMS }
     var appAudioAvailability: MeetingAppAudioCapture.Availability { MeetingAppAudioCapture.availability }
     private var selectedAppAudioSourceDescription: String? { appAudioCapture?.selectedSourceDescription }
     private var appAudioCapture: MeetingAppAudioCapture?
@@ -572,6 +772,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
     private var terminalError: Error?
     private(set) var reportableError: Error?
     private let logger = Logger(subsystem: "pieroot.todo", category: "MeetingCapture")
+    private var trackPublishTask: Task<Void, Never>?
+    private static let trackPublishInterval: Duration = .milliseconds(250)
 
     init(transcriptionSessionFactory: (any MeetingTranscriptionSessionFactory)? = nil) {
         self.transcriptionSessionFactory = transcriptionSessionFactory ?? DefaultMeetingTranscriptionSessionFactory()
@@ -609,8 +811,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
         captureDiagnosticID = generation.uuidString
         microphoneAudioBufferCount = 0
         appAudioBufferCount = 0
-        microphoneRMS = 0
-        appAudioRMS = 0
+        meter.microphoneRMS = 0
+        meter.appAudioRMS = 0
         lastSourceDiagnosticSamples = 0
         logger.info("Audio capture session=\(self.captureDiagnosticID, privacy: .public) requested microphone=\(microphoneEnabled) appAudio=\(appAudioEnabled)")
         self.microphoneEnabled = microphoneEnabled
@@ -741,7 +943,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         if appAudioEnabled, appAudioState != .waitingForAudio && appAudioState != .receivingAudio {
             throw Self.appAudioPreparationError
         }
-        elapsedMediaMs = 0
+        meter.elapsedMediaMs = 0
         recordedAudioSamples = 0
         recordedAudioPartCount = 0
         microphoneWarning = microphoneSetup?.notice
@@ -802,7 +1004,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         guard let groupID = activeMeetingID else { throw CaptureError.invalidState }
         let generation = captureGeneration
         let track = try MeetingCaptureTrackSession(sourceKind: kind, sourceLabel: label,
-            sessionStartSample: startSample, changed: { [weak self] in self?.publishTracks() })
+            sessionStartSample: startSample, changed: { [weak self] in self?.scheduleTrackPublish() })
         tracks[track.meetingID] = track
         trackOrder.append(track.meetingID)
         await track.prepare(factory: transcriptionSessionFactory, languageTag: activeLanguageTag,
@@ -832,13 +1034,28 @@ final class MeetingCaptureCoordinator: ObservableObject {
             automaticLanguageDetection: recordingAutomaticLanguageDetection)
     }
 
+    /// Track progress and results arrive many times per second. Each publish
+    /// re-renders every view observing this coordinator, so per-track changes
+    /// are coalesced; lifecycle transitions still call `publishTracks()` directly.
+    private func scheduleTrackPublish() {
+        guard trackPublishTask == nil else { return }
+        trackPublishTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: Self.trackPublishInterval) } catch { return }
+            guard let self else { return }
+            self.trackPublishTask = nil
+            self.publishTracks()
+        }
+    }
+
     private func publishTracks() {
-        liveTracks = trackOrder.compactMap { tracks[$0]?.snapshot }
+        trackPublishTask?.cancel()
+        trackPublishTask = nil
+        liveFeed.tracks = trackOrder.compactMap { tracks[$0]?.snapshot }
         recordedAudioSamples = liveTracks.reduce(Int64(0)) { $0 + $1.recordedAudioSamples }
         recordedAudioPartCount = liveTracks.reduce(0) { $0 + $1.recordedAudioPartCount }
         if status != .recording && status != .paused {
             let end = liveTracks.map { $0.sessionStartSample + $0.recordedAudioSamples }.max() ?? 0
-            elapsedMediaMs = end * 1_000 / MeetingMediaTimeline.sampleRate
+            meter.elapsedMediaMs = end * 1_000 / MeetingMediaTimeline.sampleRate
         }
         publishSourceDeliveryDiagnostics()
     }
@@ -869,7 +1086,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         let meter = router.meterSnapshot()
         // Divide first: the router uses a wide sample clock; never multiply it
         // before narrowing to the display's integer millisecond scale.
-        elapsedMediaMs = meter.elapsedSamples / (MeetingMediaTimeline.sampleRate / 1_000)
+        self.meter.elapsedMediaMs = meter.elapsedSamples / (MeetingMediaTimeline.sampleRate / 1_000)
         let paused = status == .paused
         var sources: [MeetingRecordingSourceState] = []
         sources.reserveCapacity(activeSourceTracks.count)
@@ -891,7 +1108,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
         let snapshot = MeetingRecordingActivitySnapshot(sessionID: captureDiagnosticID,
             phase: paused ? .paused : .recording, elapsedMilliseconds: elapsedMediaMs,
             updatedAt: Date(), sources: sources)
-        recordingActivity = snapshot
+        self.meter.activity = snapshot
+        if recordingSessionID != snapshot.sessionID { recordingSessionID = snapshot.sessionID }
         MeetingRecordingActivityCenter.shared.update(snapshot, ownerID: recordingActivityOwnerID)
         publishSourceDeliveryDiagnostics()
     }
@@ -902,7 +1120,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
         recordingMeterTask?.cancel()
         recordingMeterTask = nil
         recordingMeterHistories.removeAll()
-        recordingActivity = nil
+        meter.activity = nil
+        recordingSessionID = nil
         MeetingRecordingActivityCenter.shared.update(nil, ownerID: recordingActivityOwnerID)
     }
 
@@ -987,7 +1206,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
                 guard let self, self.captureGeneration == generation else { return }
                 sink.revokeMicrophone()
                 self.microphoneEnabled = false
-                self.microphoneRMS = 0
+                self.meter.microphoneRMS = 0
                 self.microphoneWarning = reason
                 Task { @MainActor [weak self] in await self?.retireSource(.microphone, revoke: true) }
             }
@@ -1283,7 +1502,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
             appAudioCapture?.revokeMicrophone()
             stopMicrophoneHardware()
             microphoneEnabled = false
-            microphoneRMS = 0
+            meter.microphoneRMS = 0
             await retireSource(.microphone, revoke: true)
             #if !targetEnvironment(macCatalyst)
             if usesSystemPickerMicrophone, appAudioState == .disabled {
@@ -1368,7 +1587,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
                               self.microphoneChangeGeneration == request, self.terminalIntent == nil else { return }
                         self.stopMicrophoneHardware()
                         self.microphoneEnabled = false
-                        self.microphoneRMS = 0
+                        self.meter.microphoneRMS = 0
                         self.microphoneWarning = AppLanguage.localized(
                             "meeting.capture.microphoneStopped",
                             defaultValue: AppLanguage.current == .english
@@ -1484,7 +1703,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
                 coordinator.requestedPickerMicrophone = false
                 coordinator.appAudioCapture?.microphoneRequested = false
                 coordinator.microphoneEnabled = false
-                coordinator.microphoneRMS = 0
+                coordinator.meter.microphoneRMS = 0
                 await coordinator.retireSource(.microphone, revoke: true)
                 if wasRecordingMicrophone || wasRequested {
                     coordinator.microphoneWarning = MeetingAppAudioCapture.message(
@@ -1519,7 +1738,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
                       self.terminalIntent == nil else { return }
                 self.stopMicrophoneHardware()
                 self.microphoneEnabled = false
-                self.microphoneRMS = 0
+                self.meter.microphoneRMS = 0
                 self.logger.notice("Audio source session=\(self.captureDiagnosticID, privacy: .public) microphone route changed; gate closed")
                 self.microphoneWarning = AppLanguage.localized(
                     "meeting.capture.microphoneRouteChanged",
@@ -1594,8 +1813,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
 
     func pause() {
         guard status == .recording else { return }
-        microphoneRMS = 0
-        appAudioRMS = 0
+        meter.microphoneRMS = 0
+        meter.appAudioRMS = 0
         canonicalPipeline?.pause(hostTime: Self.hostTime)
         outputCapture?.pause()
         #if targetEnvironment(macCatalyst)
@@ -1788,8 +2007,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
         appAudioCapture = nil
         appAudioState = .disabled
         microphoneEnabled = false
-        microphoneRMS = 0
-        appAudioRMS = 0
+        meter.microphoneRMS = 0
+        meter.appAudioRMS = 0
         for task in sourceRetirements.values { await task.value }
         switch terminalIntent {
         case .cancel:
@@ -1865,7 +2084,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         activeSourceTracks.removeAll()
         sourceRetirements.removeAll()
         trackFinalizations.removeAll()
-        liveTracks = []
+        liveFeed.tracks = []
         appAudioSources = []
         recoveredCaptures = []
         activeMeetingID = nil
@@ -1877,8 +2096,8 @@ final class MeetingCaptureCoordinator: ObservableObject {
         guard let mixer = canonicalPipeline else { return }
         let delivered = mixer.deliveryMetrics()
         let levels = mixer.sourceLevels()
-        microphoneRMS = microphoneEnabled && status == .recording ? levels.microphoneRMS : 0
-        appAudioRMS = status == .recording ? levels.appAudioRMS : 0
+        meter.setLevels(microphone: microphoneEnabled && status == .recording ? levels.microphoneRMS : 0,
+                        appAudio: status == .recording ? levels.appAudioRMS : 0)
         let firstDelivery = (microphoneAudioBufferCount == 0 && delivered.microphoneBuffers > 0)
             || (appAudioBufferCount == 0 && delivered.appAudioBuffers > 0)
         microphoneAudioBufferCount = delivered.microphoneBuffers

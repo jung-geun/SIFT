@@ -412,8 +412,20 @@ struct MailboxPagingState: Equatable {
 enum MailboxPagingPolicy {
     nonisolated static let pageSize = 100
     nonisolated static let updatesMinimumInterval: TimeInterval = 30
+    /// Mirrors Google's Thunderbird IMAP guidance; this is an app cadence,
+    /// not a published Gmail command-rate quota.
+    nonisolated static let gmailDiscoveryMinimumInterval: TimeInterval = 10 * 60
     nonisolated static let pollInterval: TimeInterval = 45
+    nonisolated static func discoveryMinimumInterval(for provider: MailProvider) -> TimeInterval {
+        provider == .gmail ? gmailDiscoveryMinimumInterval : updatesMinimumInterval
+    }
     nonisolated static let backgroundRefreshInterval: TimeInterval = 15 * 60
     nonisolated static let maxUpdateDrainPages = 10
     nonisolated static let bodyPrefetchBatchSize = 8
+    /// A row whose last background body fetch was attempted within this window
+    /// is skipped. Unreadable mail (attachment-only, oversized, no text part) has
+    /// no durable marker, so the attempt timestamp is what stops re-downloading it.
+    nonisolated static let bodyPrefetchRetryCooldown: TimeInterval = 60 * 60
+    /// Candidate rows read per store fetch while filling one prefetch batch.
+    nonisolated static let bodyPrefetchScanPageSize = 32
 }

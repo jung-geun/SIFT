@@ -4,7 +4,7 @@ import SwiftData
 struct GlobalSearchResultsView: View {
     let appContainer: ModelContainer
     let emailContainer: ModelContainer
-    let meetingContainer: ModelContainer
+    let meetingContainer: ModelContainer?
     let mailAccess: MailboxCachedProviderAccess?
 
     @Binding var searchText: String
@@ -224,24 +224,33 @@ struct GlobalSearchResultsView: View {
                 MailDetailView(email: mail)
                     .modelContainer(emailContainer)
             case .meeting(let meeting):
-                MeetingDetailView(meeting: meeting)
-                    .modelContainer(meetingContainer)
+                if let meetingContainer {
+                    MeetingDetailView(meeting: meeting)
+                        .modelContainer(meetingContainer)
+                } else {
+                    unavailableRecordView
+                }
             }
         } else {
-            VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.largeTitle)
-                    .foregroundStyle(.orange)
-                Text(AppLanguage.localized("search.result.unavailable", defaultValue: "이 항목은 더 이상 사용할 수 없습니다.", language: .current, comment: "Search result unavailable."))
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
-            }
-            .padding()
-            .task {
-                await loadCorpusAndSearch()
-            }
+            unavailableRecordView
+                .task {
+                    await loadCorpusAndSearch()
+                }
         }
     }
+
+    private var unavailableRecordView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle)
+                .foregroundStyle(.orange)
+            Text(AppLanguage.localized("search.result.unavailable", defaultValue: "이 항목은 더 이상 사용할 수 없습니다.", language: .current, comment: "Search result unavailable."))
+                .font(.headline)
+                .multilineTextAlignment(.center)
+        }
+        .padding()
+    }
+
 
     private func loadCorpusAndSearch() async {
         searchTask?.cancel()

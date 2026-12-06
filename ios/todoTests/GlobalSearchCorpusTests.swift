@@ -424,4 +424,75 @@ struct GlobalSearchCorpusTests {
         )
         #expect(deletedMeetingResolved == nil)
     }
+    @Test("Todo and mail search remain available without meeting storage")
+    func searchAndResolveWithoutMeetingStore() throws {
+        let appContainer = try makeAppContainer()
+        let emailContainer = try makeEmailContainer()
+        let todo = Todo(title: "Task Search Without Meeting")
+        let mail = EmailMessage(
+            id: "mail-without-meeting-store",
+            subject: "Mail Search Without Meeting",
+            receivedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        mail.providerRawValue = MailProvider.gmail.rawValue
+        mail.sourceAccountNamespace = "user@domain.com"
+        mail.isInInbox = true
+        appContainer.mainContext.insert(todo)
+        emailContainer.mainContext.insert(mail)
+        try appContainer.mainContext.save()
+        try emailContainer.mainContext.save()
+
+        let mailAccess = MailboxCachedProviderAccess(
+            activeGmailNamespace: "user@domain.com",
+            activeOutlookNamespace: ""
+        )
+        let documents = try GlobalSearchCorpusBuilder.build(
+            appContainer: appContainer,
+            emailContainer: emailContainer,
+            meetingContainer: nil,
+            mailAccess: mailAccess
+        )
+        let todoDocumentCount = documents.filter { $0.source == .todo }.count
+        let mailDocumentCount = documents.filter { $0.source == .mail }.count
+        #expect(todoDocumentCount == 1)
+        #expect(mailDocumentCount == 1)
+        #expect(GlobalSearchService.search(query: "Task Search Without Meeting", documents: documents).count == 1)
+        #expect(GlobalSearchService.search(query: "Mail Search Without Meeting", documents: documents).count == 1)
+
+        let resolvedTodo = try GlobalSearchCorpusBuilder.resolve(
+            .todo(todo.id),
+            appContainer: appContainer,
+            emailContainer: emailContainer,
+            meetingContainer: nil,
+            mailAccess: mailAccess
+        )
+        if case .todo(let result) = resolvedTodo {
+            #expect(result.id == todo.id)
+        } else {
+            Issue.record("Expected todo resolution without meeting storage")
+        }
+
+        let resolvedMail = try GlobalSearchCorpusBuilder.resolve(
+            .mail(EmailMessageKey(mail)),
+            appContainer: appContainer,
+            emailContainer: emailContainer,
+            meetingContainer: nil,
+            mailAccess: mailAccess
+        )
+        if case .mail(let result) = resolvedMail {
+            #expect(EmailMessageKey(result) == EmailMessageKey(mail))
+        } else {
+            Issue.record("Expected mail resolution without meeting storage")
+        }
+
+        let missingMeeting = try GlobalSearchCorpusBuilder.resolve(
+            .meeting("unavailable-meeting"),
+            appContainer: appContainer,
+            emailContainer: emailContainer,
+            meetingContainer: nil,
+            mailAccess: mailAccess
+        )
+        #expect(missingMeeting.map { _ in true } == nil)
+    }
+
 }

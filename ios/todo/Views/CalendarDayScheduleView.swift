@@ -470,13 +470,9 @@ struct DayDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var dateTitle: String {
-        let formatter = DateFormatter()
-        formatter.locale = AppLanguage.current.locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
-        return formatter.string(from: date)
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted,
+                                        locale: AppLanguage.current.locale,
+                                        calendar: calendar, timeZone: calendar.timeZone))
     }
 
     var body: some View {
@@ -553,7 +549,6 @@ private struct CalendarScheduleContent: View {
     @ScaledMetric(relativeTo: .caption) private var compactTitleLineHeight: CGFloat = 16
     @ScaledMetric(relativeTo: .caption2) private var compactTimeLineHeight: CGFloat = 14
     private let rollingWindowDayCount = 121
-    private let dateFormatter: DateFormatter
 
     init(startDate: Date, dayCount: Int, events: [CalendarService.CalendarEventSummary], todos: [Todo],
          calendar: Calendar, today: Date, mode: Mode, onDataChanged: @escaping () -> Void,
@@ -580,11 +575,6 @@ private struct CalendarScheduleContent: View {
         _leadingVisibleDate = State(initialValue: calendar.startOfDay(for: scrollTargetDate ?? startDate))
         let firstColumn = dayCount > 1 ? 60 : 0
         _visibleColumns = State(initialValue: firstColumn..<(firstColumn + min(max(dayCount, 1), 3)))
-        let formatter = DateFormatter()
-        formatter.locale = AppLanguage.current.locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        dateFormatter = formatter
         _now = State(initialValue: Date())
     }
 
@@ -811,7 +801,7 @@ private struct CalendarScheduleContent: View {
             }
         }
         .clipped()
-        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onReceive(Self.minuteTick) { now = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.timeline")
     }
@@ -830,7 +820,7 @@ private struct CalendarScheduleContent: View {
                 .background(AppTheme.surface)
                 .modifier(TimelinePinnedGutter())
                 .zIndex(1)
-            HStack(spacing: 0) {
+            LazyHStack(spacing: 0) {
                 ForEach(days) { day in
                     let isToday = calendar.isDate(day.date, inSameDayAs: today)
                     ViewThatFits(in: .vertical) {
@@ -1266,9 +1256,14 @@ private struct CalendarScheduleContent: View {
     }
 
     private func dateLabel(_ date: Date, template: String) -> String {
-        dateFormatter.setLocalizedDateFormatFromTemplate(template)
-        return dateFormatter.string(from: date)
+        CalendarScheduleDateFormatters.formatter(
+            template: template, locale: AppLanguage.current.locale, calendar: calendar
+        ).string(from: date)
     }
+
+    /// One shared publisher: building it inside `body` resubscribed on every scroll-driven
+    /// re-render and kept restarting the 60-second countdown for the now line.
+    private static let minuteTick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     private func itemControl(_ item: CalendarScheduleItem, compact: Bool, showTime: Bool, height: CGFloat?) -> some View {
         let showsTime = showTime && (!compact || (height ?? .infinity) >= compactTitleLineHeight + compactTimeLineHeight + 12)
@@ -1433,5 +1428,24 @@ private struct CalendarScheduleContent: View {
 
     private func didMutate() {
         onDataChanged()
+    }
+}
+
+/// Template formatters are expensive to configure (ICU pattern generation), and the
+/// timeline header asks for several per day on every scroll-driven re-render.
+@MainActor
+private enum CalendarScheduleDateFormatters {
+    private static var cache: [String: DateFormatter] = [:]
+
+    static func formatter(template: String, locale: Locale, calendar: Calendar) -> DateFormatter {
+        let key = "\(template)|\(locale.identifier)|\(calendar.identifier)|\(calendar.timeZone.identifier)"
+        if let cached = cache[key] { return cached }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        cache[key] = formatter
+        return formatter
     }
 }

@@ -3,9 +3,13 @@ import SwiftData
 import Testing
 @testable import todo
 
-@Suite("Explicit ChatGPT meeting summaries")
-@MainActor
-struct MeetingOpenAISummaryTests {
+extension CloudSyncIsolationTests {
+    @Suite("Explicit ChatGPT meeting summaries")
+    @MainActor
+    struct MeetingOpenAISummaryTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingOpenAISummaryTests {
     @Test("whole transcript and every synthesis use the selected GPT model with original citations",
           arguments: [MeetingSummaryModel.gptLuna, .gptSol])
     func fullTranscriptCitationsAndProvenance(model: MeetingSummaryModel) async throws {

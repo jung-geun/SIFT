@@ -181,6 +181,25 @@
         "Moins de données sont envoyées à iCloud : les corps HTML des e-mails restent sur chaque appareil, et l'historique des actions et des audits de plus de 120 jours est nettoyé automatiquement.",
         "Un tri IA manuel qui ne répond plus se termine par une erreur au bout de 10 minutes, et l'analyse des e-mails n'affiche plus la bannière de tri."
       ]
+    },
+    "1.0.18": {
+      "summary": "Nous avons amélioré la liste des tâches et les indications iCloud, la récupération du stockage des réunions et le suivi du tri par IA.",
+      "details": [
+        "La confirmation du stockage complet dans iCloud s’affiche dans une feuille défilante, avec moins de détails d’erreur superflus.",
+        "Les modifications iCloud simultanées sont fusionnées champ par champ et les chemins de fichiers synchronisés sont normalisés.",
+        "La recherche de tâches et d’e-mails reste disponible lorsque le stockage des réunions est verrouillé ; il se rouvre après déverrouillage.",
+        "La progression du tri par IA et l’évaluation des échéances sont améliorées ; les éditeurs et l’affichage paysage ont aussi été ajustés."
+      ]
+    },
+    "1.0.19": {
+      "summary": "La liste de tâches, iCloud et la récupération du stockage des réunions ont été affinés ; la transcription en direct par réunion et des lectures Gmail plus sûres et plafonnées ont été ajoutées.",
+      "details": [
+        "Le nombre de tâches en cours est affiché et les tâches terminées sont conservées quelle que soit la taille de la base. Les rappels ne sont reprogrammés qu’en cas de changement pertinent.",
+        "Les modifications iCloud simultanées sont fusionnées champ par champ et la confirmation du stockage complet s’affiche dans une feuille défilante. iCloud et la boîte mail refont moins de travail inutile.",
+        "La transcription en direct se choisit par réunion sur la carte Nouvelle réunion. Désactivée, l’audio enregistré est transcrit après l’arrêt et les longues réunions restent fluides.",
+        "La recherche de tâches et d’e-mails fonctionne lorsque le stockage des réunions est verrouillé. Le tri par IA affiche sa progression et une évaluation des échéances plus claire ; éditeurs et affichage paysage ajustés.",
+        "L’approbation du courrier ne s’affiche plus automatiquement ; elle se fait depuis la capsule de demande. Un mot de passe IMAP approuvé est réutilisé pendant la session. Gmail est vérifié toutes les 10 minutes, avec au plus 6 lectures par minute et par installation."
+      ]
     }
   }
 }

@@ -1,0 +1,12 @@
+{
+  "tag": "1.0.19",
+  "date": "2026-12-06",
+  "summary": "할 일·iCloud·회의 복구를 개선하고 회의별 실시간 전사와 Gmail 제한을 추가했습니다. Improved tasks, iCloud, meeting recovery, per-meeting live transcription, and Gmail safeguards.",
+  "details": [
+    "진행 중 할 일 수를 표시하고 완료 항목을 보존합니다. / Active task counts are shown, and completed tasks are retained.",
+    "iCloud 동시 편집은 필드별로 병합하고 반복 확인을 줄였습니다. / Concurrent iCloud edits merge field by field, with fewer redundant checks.",
+    "회의마다 실시간 전사를 선택할 수 있습니다. 기본값은 끄기이며, 저장 오디오는 정지 후 전사합니다. / Live transcription is optional per meeting; saved audio is transcribed after stopping.",
+    "잠긴 회의 저장소에서도 할 일·메일을 검색하고 AI 정리 진행 상황과 편집 화면을 개선했습니다. / Task and mail search work while locked; AI progress and editors are improved.",
+    "메일 승인은 요청에서 수동으로 하고 IMAP 비밀번호는 세션 동안 재사용합니다. Gmail은 10분마다 확인하고 분당 최대 6건 읽습니다. / Mail approval is manual, approved IMAP passwords are reused per session, and Gmail reads are capped at six per minute."
+  ]
+}

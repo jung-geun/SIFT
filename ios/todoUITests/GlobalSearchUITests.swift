@@ -23,7 +23,7 @@ final class GlobalSearchUITests: SIFTUITestCase {
             tap(title, message: "제목 필드가 없습니다.")
             title.typeText(todoTitle)
             tap(app.buttons["todo.add.saveButton"], message: "할 일 저장 버튼이 없습니다.")
-            require(app.staticTexts[todoTitle], message: "검색용 할 일이 생성되지 않았습니다.")
+            require(labeled(todoTitle), message: "검색용 할 일이 생성되지 않았습니다.")
         }
 
         step("고정 검색 필드로 할 일 찾기") {

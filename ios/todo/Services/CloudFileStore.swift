@@ -41,7 +41,7 @@ actor CloudFileStore {
     }
 
 
-    init(root: URL) { self.root = root.standardizedFileURL.resolvingSymlinksInPath() }
+    init(root: URL) { self.root = root.canonicalFileURL }
 
     nonisolated static func isPortablePath(_ path: String) -> Bool {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)

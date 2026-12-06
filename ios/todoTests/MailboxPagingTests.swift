@@ -82,6 +82,32 @@ struct MailboxPagingTests {
         #expect(EmailAnalysisContract.currentActionItems(for: email).isEmpty)
     }
 
+    @Test("An empty delta page leaves cached mail untouched and stays a cheap commit")
+    func emptyDeltaPageIsCheapCommit() throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let cached = EmailMessage(id: "cached", isRead: false, labelIDs: ["INBOX"], isInInbox: true)
+        context.insert(cached)
+        try context.save()
+        var saves = 0
+        let store = MailboxLocalStore(defaults: try makeDefaults(), saveContext: { saves += 1; try $0.save() })
+
+        #expect(try store.upsert(MailboxPage(messages: [], nextCursor: nil), into: context).isEmpty)
+        #expect(saves == 1)
+        #expect(!context.hasChanges)
+        #expect(cached.isInInbox)
+
+        // A namespace reset still reconciles even when the page carries no messages.
+        let gmail = EmailMessage(id: "gmail", provider: .gmail, rawMessageID: "gmail",
+                                 isInInbox: true, sourceAccountNamespace: "fixture@example.com")
+        context.insert(gmail)
+        try context.save()
+        try store.upsert(MailboxPage(messages: [], nextCursor: nil, requiresInboxReconcile: true),
+                         into: context, resetNamespace: "fixture@example.com")
+        #expect(saves == 2)
+        #expect(!gmail.isInInbox)
+    }
+
     @Test("Only genuine inserts become app-unseen, independently of provider unread")
     func testInsertedKeysAndLocalAttentionState() throws {
         let container = try makeContainer()

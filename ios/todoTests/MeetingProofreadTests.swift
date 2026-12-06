@@ -8,8 +8,12 @@ import Testing
 // 교정 전(raw) ↔ 교정 후(current) 전사를 비교해 무엇이 바뀌었는지 계산하는
 // 순수 로직 검증. 시뮬레이터에서 AFM/MLX 없이 실행 가능.
 
-@Suite("MeetingProofread 교정 diff")
-struct MeetingProofreadTests {
+extension CloudSyncIsolationTests {
+    @Suite("MeetingProofread 교정 diff")
+    struct MeetingProofreadTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingProofreadTests {
 
     private func seg(_ start: Int64, _ text: String) -> MeetingSegment {
         MeetingSegment(id: "seg-\(start)", startMs: start, endMs: start + 1_000, text: text)

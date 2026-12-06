@@ -38,11 +38,21 @@ struct OpenTodoAction {
     func callAsFunction(_ todo: Todo) { open(todo) }
 }
 
+private struct AnalyzingTodoKey: EnvironmentKey {
+    static let defaultValue: Set<UUID> = []
+}
+
 private struct OpenTodoKey: EnvironmentKey {
     static let defaultValue = OpenTodoAction { _ in }
 }
 
 extension EnvironmentValues {
+    /// To-dos the AI pass is analyzing right now (one per request, or every pending one in a batch).
+    var analyzingTodoIDs: Set<UUID> {
+        get { self[AnalyzingTodoKey.self] }
+        set { self[AnalyzingTodoKey.self] = newValue }
+    }
+
     var openTodo: OpenTodoAction {
         get { self[OpenTodoKey.self] }
         set { self[OpenTodoKey.self] = newValue }
@@ -51,6 +61,7 @@ extension EnvironmentValues {
 
 private struct TodoRowView: View {
     @Environment(\.openTodo) private var openTodo
+    @Environment(\.analyzingTodoIDs) private var analyzingTodoIDs
     let todo: Todo
     var onToggleComplete: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
@@ -140,7 +151,13 @@ private struct TodoRowView: View {
 
             Spacer(minLength: 0)
 
-            if todo.hasSuccessfulAIAnalysis {
+            if analyzingTodoIDs.contains(todo.id) {
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.accent)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    .accessibilityLabel(AppLanguage.localized("todo.row.analyzing", defaultValue: "AI 분석 중", language: .current, comment: "Row is being analyzed by AI."))
+            } else if todo.hasSuccessfulAIAnalysis {
                 Image(systemName: "sparkles")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -327,6 +344,33 @@ private enum TodoUndoAction {
     case delete(snapshot: TodoUndoSnapshot)
     case restore(snapshot: TodoUndoSnapshot)
 }
+private struct TodoNotificationSignature: Equatable {
+    private struct Entry: Equatable {
+        let id: UUID
+        let title: String
+        let dueDate: Date
+        let reminderOffsets: [Double]
+        let effectivePriority: Double
+        let updatedAt: Date
+    }
+
+    private let entries: [Entry]
+
+    init(todos: [Todo], now: Date) {
+        entries = todos.compactMap { todo in
+            guard !todo.isCompleted, let dueDate = todo.dueDate, dueDate > now else { return nil }
+            return Entry(
+                id: todo.id,
+                title: todo.title,
+                dueDate: dueDate,
+                reminderOffsets: todo.reminderOffsets.sorted(),
+                effectivePriority: todo.effectivePriority,
+                updatedAt: todo.updatedAt
+            )
+        }
+    }
+}
+
 
 // The iPhone home list is deadline-led; AI scores never hide or outrank an overdue task.
 enum TodoListOrdering {
@@ -346,6 +390,12 @@ enum TodoListOrdering {
                 return lhs.id.uuidString < rhs.id.uuidString
             }
     }
+    static func activeCount(from todos: [Todo]) -> Int {
+        todos.reduce(into: 0) { count, todo in
+            if !todo.isCompleted && todo.triage == .todo { count += 1 }
+        }
+    }
+
 }
 
 // MARK: - Main List View
@@ -353,12 +403,14 @@ enum TodoListOrdering {
 struct TodoListView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// Phone landscape: keep the header to one bar, like Camera only re-orients what it must.
+    /// Search collapses to a toolbar button and the filter/tag chip rows fold into one menu.
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \Todo.createdAt, order: .reverse) private var todos: [Todo]
     @Query(sort: \Persona.updatedAt, order: .reverse) private var personas: [Persona]
-    @Query private var auditEvents: [TaskAuditEvent]
-    @Query private var behaviorEvents: [TaskBehaviorEvent]
-    @Query private var memoryAnalyses: [MemoryAnalysis]
 
     @AppStorage("pieroot.todo.hasOnboarded") private var hasOnboarded = false
     @AppStorage("pieroot.todo.hasCompletedTutorial") private var hasCompletedTutorial = false
@@ -396,11 +448,21 @@ struct TodoListView: View {
         comment: "Initial AI prioritization progress."
     )
     @State private var prioritizingProgressValue: Double? = nil
+    /// The pass in flight, so the banner can cancel it.
+    @State private var prioritizeTask: Task<Void, Never>?
+    /// Rows currently being analyzed; each shows a live indicator in place.
+    @State private var analyzingTodoIDs: Set<UUID> = []
+    /// Measured seconds per to-do from earlier passes, so the first wait already has an estimate.
+    @AppStorage("pieroot.todo.ai.secondsPerItem") private var prioritizeSecondsPerItem: Double = 5
+    @State private var prioritizeStartedAt: Date?
+    @State private var prioritizeCompleted = 0
+    @State private var prioritizeTotal = 0
     @State private var showAFMError = false
     @State private var saveError: String?
-    @State private var lastNotificationSignature = ""
+    @State private var lastNotificationSignature: TodoNotificationSignature?
 
     @State private var globalSearchText = ""
+    @State private var isSearchPresented = false
 #if DEBUG
     @State private var calendarRefreshCount = 0
 #endif
@@ -429,32 +491,20 @@ struct TodoListView: View {
     @AppStorage("pieroot.todo.iCloudInitialSyncDone") private var initialSyncDone = false
     @State private var showPostSyncPersonaSetup = false
 
-    /// 모든 CloudKit-backed 앱 스키마 엔티티의 라이브 합계.
-    private var totalSyncedCount: Int {
+    /// 모든 CloudKit-backed 앱 스키마 엔티티의 합계.
+    /// History tables are counted on demand instead of observed with `@Query`: observing them
+    /// materialized every row and re-rendered the whole list on each history insert, while the
+    /// total only matters for import progress.
+    private func totalSyncedCount() -> Int {
         todos.count
             + personas.count
-            + auditEvents.count
-            + behaviorEvents.count
-            + memoryAnalyses.count
+            + ((try? modelContext.fetchCount(FetchDescriptor<TaskAuditEvent>())) ?? 0)
+            + ((try? modelContext.fetchCount(FetchDescriptor<TaskBehaviorEvent>())) ?? 0)
+            + ((try? modelContext.fetchCount(FetchDescriptor<MemoryAnalysis>())) ?? 0)
     }
 
-    private var notificationSignature: String {
-        let futureTodos = todos
-            .filter { !$0.isCompleted && ($0.dueDate ?? .distantPast) > Date() }
-            .sorted { $0.id.uuidString < $1.id.uuidString }
-
-        return futureTodos.map { todo in
-            let dueDate = todo.dueDate?.timeIntervalSince1970 ?? 0
-            let offsets = todo.reminderOffsets.sorted().map { String($0) }.joined(separator: ",")
-            return [
-                todo.id.uuidString,
-                todo.title,
-                String(dueDate),
-                offsets,
-                String(todo.effectivePriority),
-                String(todo.updatedAt.timeIntervalSince1970)
-            ].joined(separator: "|")
-        }.joined(separator: "\n")
+    private var notificationSignature: TodoNotificationSignature {
+        TodoNotificationSignature(todos: todos, now: Date())
     }
 
     private func rescheduleNotificationsIfNeeded(force: Bool = false) async {
@@ -537,6 +587,9 @@ struct TodoListView: View {
     var overdueCount: Int { todos.filter { $0.isOverdue && $0.triage == .todo }.count }
     var reviewCount: Int  { todos.filter { !$0.isCompleted && $0.triage == .review }.count }
 
+    var activeCount: Int { TodoListOrdering.activeCount(from: todos) }
+
+
     // MARK: - Body
 
     var body: some View {
@@ -551,7 +604,8 @@ struct TodoListView: View {
             }
                 .searchable(
                     text: $globalSearchText,
-                    placement: .navigationBarDrawer(displayMode: .always),
+                    isPresented: $isSearchPresented,
+                    placement: isCompactHeight ? .toolbar : .navigationBarDrawer(displayMode: .always),
                     prompt: Text(AppLanguage.localized(
                         "search.prompt",
                         defaultValue: "할 일, 메일, 회의 검색",
@@ -559,10 +613,15 @@ struct TodoListView: View {
                         comment: "Global search prompt."
                     ))
                 )
+                .searchToolbarBehavior(isCompactHeight ? .minimize : .automatic)
+                // Switching placement on rotation otherwise leaves an empty search activated,
+                // hiding the title and toolbar. Keep a search the user is actually typing.
+                .onChange(of: verticalSizeClass) { _, _ in
+                    if globalSearchText.isEmpty { isSearchPresented = false }
+                }
                 .overlay {
                     if let globalSearchAppContainer,
                        let globalSearchEmailContainer,
-                       let globalSearchMeetingContainer,
                        !globalSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         GlobalSearchResultsView(
                             appContainer: globalSearchAppContainer,
@@ -593,11 +652,12 @@ struct TodoListView: View {
                             iCloudSyncBanner
                                 .transition(reduceMotion ? .identity : .opacity)
                         }
-                        if showPrioritizingIndicator {
-                            prioritizingBanner
-                        }
                     }
                     .allowsHitTesting(false)
+                    if showPrioritizingIndicator {
+                        prioritizingBanner
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
                 .padding(.bottom, 8)
             }
@@ -647,7 +707,7 @@ struct TodoListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .tutorialRunPrioritizeRequested)) { _ in
             let activeTodos = TodoPriorityScope.candidates(from: todos)
             guard !isPrioritizing, !activeTodos.isEmpty else { return }
-            Task { await runPrioritize() }
+            startPrioritize()
         }
         .onAppear {
             tutorial?.handleTodoListAppeared()
@@ -658,26 +718,42 @@ struct TodoListView: View {
             // 등록 대기열 만료 항목 자동 제거
             let now = Date()
             let analysisCalendarIDs = CalendarService.taskAnalysisCalendarIDs()
+            var deletedModels = Set<ObjectIdentifier>()
             for todo in todos where TodoEligibilityReconciler.isExpiredReview(
                 todo, now: now, selectedCalendarIDs: analysisCalendarIDs
             ) {
                 await TodoEligibilityReconciler.shared.reconcile(todo)
                 TaskBehaviorRecorder.recordDeletion(of: todo, actor: .system, in: modelContext)
+                deletedModels.insert(ObjectIdentifier(todo))
                 modelContext.delete(todo)
             }
             // Only selected, unambiguous calendar suggestions can auto-promote.
+            // Never hand just-deleted models across the await: reading a deleted, autosaved
+            // model's attributes traps, so filter by object identity without touching them.
             await TodoEligibilityReconciler.shared.promoteUpcomingRecurringReviews(
-                in: todos, now: now, selectedCalendarIDs: analysisCalendarIDs
+                in: todos.filter { !deletedModels.contains(ObjectIdentifier($0)) },
+                now: now, selectedCalendarIDs: analysisCalendarIDs
             )
             await rescheduleNotificationsIfNeeded(force: true)
             // 앱 레벨에서 initialCount: 0으로 startObserving한 경우 기준치 보정
-            syncMonitor.updateBaseline(totalSyncedCount)
+            syncMonitor.updateBaseline(totalSyncedCount())
         }
         .onChange(of: notificationSignature) {
             Task { await rescheduleNotificationsIfNeeded() }
         }
-        .onChange(of: totalSyncedCount) {
-            syncMonitor.updateCount(totalSyncedCount)
+        .task(id: syncMonitor.phase == .importing) {
+            // Import progress only; the monitor ignores counts outside `.importing`.
+            var lastTotal: Int?
+            while !Task.isCancelled, syncMonitor.phase == .importing {
+                let total = totalSyncedCount()
+                // Pin the pre-import baseline first so existing local rows never read as imported.
+                if lastTotal == nil { syncMonitor.updateBaseline(total) }
+                if total != lastTotal {
+                    syncMonitor.updateCount(total)
+                    lastTotal = total
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
         .onChange(of: syncMonitor.phase) { _, newPhase in
             guard UserCloudSyncPolicy.isRequested, FullCloudSyncService.shared.hasFinishedInitialRestore else { return }
@@ -712,7 +788,7 @@ struct TodoListView: View {
             isPresented: $showAFMError
         ) {
             Button(AppLanguage.localized("action.retry", defaultValue: "다시 시도", language: .current, comment: "Retry action.")) {
-                Task { await runPrioritize() }
+                startPrioritize()
             }
             Button(AppLanguage.localized("action.cancel", defaultValue: "취소", language: .current, comment: "Cancel action."), role: .cancel) {}
         } message: {
@@ -735,6 +811,7 @@ struct TodoListView: View {
         // discards unsaved draft edits, the same as Cancel: nothing reaches the store until Save.
         // iPad uses a sheet, not a popover: a popover is too small for the full editor form.
         .environment(\.openTodo, OpenTodoAction { editingTodo = $0 })
+        .environment(\.analyzingTodoIDs, analyzingTodoIDs)
         .modifier(TodoEditorPresentation(editingTodo: $editingTodo))
     }
 
@@ -742,10 +819,13 @@ struct TodoListView: View {
 
     private var todoBoard: some View {
         VStack(spacing: 0) {
-            #if !targetEnvironment(macCatalyst)
-            boardCategoryBar
-            #endif
-            tagFilterRow
+            // Compact height folds these rows into the toolbar filter menu and More menu.
+            if !isCompactHeight {
+                #if !targetEnvironment(macCatalyst)
+                boardCategoryBar
+                #endif
+                tagFilterRow
+            }
             TodoBoardView(
                 todos: Self.applyingTag(selectedTag, to: todos),
                 showActiveColumn: $showActiveColumn,
@@ -826,11 +906,12 @@ struct TodoListView: View {
     /// Shared by list and board so both layouts expose the same tag view.
     @ViewBuilder
     private var tagFilterRow: some View {
-        if !allTagNames.isEmpty || selectedTag != nil {
+        let tagNames = allTagNames
+        if !tagNames.isEmpty || selectedTag != nil {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     tagChip(nil)
-                    ForEach(allTagNames, id: \.self) { tag in
+                    ForEach(tagNames, id: \.self) { tag in
                         tagChip(tag)
                     }
                 }
@@ -858,20 +939,22 @@ struct TodoListView: View {
 
     private func filterChip(_ f: TodoFilter) -> some View {
         let isSelected = filter == f
+        let badgeCount = switch f {
+        case .active: activeCount
+        case .overdue: overdueCount
+        case .review: reviewCount
+        default: 0
+        }
         return Button {
             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { filter = f }
         } label: {
             HStack(spacing: 6) {
                 Text(f.localizedTitle)
-                if f == .overdue && overdueCount > 0 {
-                    Text("\(overdueCount)")
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .accessibilityIdentifier("todo.filter.count.\(f.rawValue)")
                         .monospacedDigit()
-                        .foregroundStyle(AppTheme.destructive)
-                }
-                if f == .review && reviewCount > 0 {
-                    Text("\(reviewCount)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(f == .overdue ? AppTheme.destructive : .secondary)
                 }
             }
             .font(.subheadline.weight(isSelected ? .semibold : .regular))
@@ -886,22 +969,25 @@ struct TodoListView: View {
 
     private var todoList: some View {
         VStack(spacing: 0) {
-            filterBar
+            if !isCompactHeight {
+                filterBar
+            }
             todoRows
         }
         .background(AppTheme.canvas)
     }
 
     private var todoRows: some View {
-        List {
-            if filteredTodos.isEmpty {
+        let visibleTodos = filteredTodos
+        return List {
+            if visibleTodos.isEmpty {
                 Section {
                     emptyState
                         .frame(maxWidth: .infinity, minHeight: 280)
                         .listRowBackground(Color.clear)
                 }
             } else {
-                ForEach(filteredTodos) { todo in
+                ForEach(visibleTodos) { todo in
                     TodoRowView(
                         todo: todo,
                         onToggleComplete: { toggleComplete(todo) },
@@ -918,7 +1004,6 @@ struct TodoListView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         deleteButton(todo)
                     }
-                    .todoBlankAreaExcluded()
                 }
             }
         }
@@ -975,7 +1060,6 @@ struct TodoListView: View {
                 .buttonBorderShape(.roundedRectangle(radius: AppTheme.controlRadius))
                 .padding(.top, 8)
                 .disabled(!canOpenAddTodoDuringTutorial)
-                .todoBlankAreaExcluded()
             }
         }
         .frame(maxWidth: 420)
@@ -1015,38 +1099,88 @@ struct TodoListView: View {
     }
 
     private var prioritizingBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Group {
-                if let prioritizingProgressValue {
-                    ProgressView(value: prioritizingProgressValue)
-                        .controlSize(.small)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.title3)
+                .foregroundStyle(AppTheme.accent)
+                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(prioritizingStatusText)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    if prioritizeTotal > 0 {
+                        Text("\(prioritizeCompleted)/\(prioritizeTotal)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                    }
+                }
+                // A batch request reports nothing until it returns; advance the bar on the
+                // measured pace so the wait never looks frozen, and never past the real result.
+                TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: prioritizeDisplayedProgress(now: context.date))
+                            .animation(reduceMotion ? nil : .linear(duration: 0.25), value: prioritizeDisplayedProgress(now: context.date))
+                        Text(prioritizeRemainingText(now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
             }
-            .frame(width: 28)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(prioritizingStatusText)
-                    .font(.subheadline.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(
-                    AppLanguage.localized(
-                        "todo.priority.backgroundWarning",
-                        defaultValue: "앱을 나가거나 화면을 끄면 분석이 중단됩니다",
-                        language: .current,
-                        comment: "Background analysis warning."
-                    )
-                )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            // Status reads as one element; the cancel button stays its own control.
+            .accessibilityElement(children: .combine)
+            Button {
+                prioritizeTask?.cancel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(AppLanguage.localized("action.cancel", defaultValue: "취소", language: .current, comment: "Cancel AI prioritization."))
+            .accessibilityIdentifier("todo.prioritize.cancel")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+        .padding(.leading, 16)
+        .padding(.trailing, 4)
+        .padding(.vertical, 12)
         .frame(maxWidth: 560, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
         .padding(.horizontal, 24)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("todo.prioritize.banner")
+    }
+
+    private var prioritizeExpectedSeconds: Double {
+        max(2, prioritizeSecondsPerItem * Double(max(1, prioritizeTotal)))
+    }
+
+    private func prioritizeDisplayedProgress(now: Date) -> Double {
+        let real = prioritizingProgressValue ?? 0
+        guard let start = prioritizeStartedAt, real < 1 else { return real }
+        // Eases toward 90%: fast at first, never claiming completion it has not reached.
+        let estimate = 0.9 * (1 - exp(-now.timeIntervalSince(start) / prioritizeExpectedSeconds))
+        return max(real, estimate)
+    }
+
+    /// Counts down from the measured pace; once over time, says so instead of showing a stale number.
+    private func prioritizeRemainingText(now: Date) -> String {
+        if prioritizeTotal > 0, prioritizeCompleted >= prioritizeTotal { return "" }
+        guard let start = prioritizeStartedAt, prioritizeTotal > prioritizeCompleted else {
+            return AppLanguage.localized("todo.priority.backgroundWarning", defaultValue: "앱을 나가거나 화면을 끄면 분석이 중단됩니다", language: .current, comment: "Background analysis warning.")
+        }
+        let elapsed = now.timeIntervalSince(start)
+        let perItem = prioritizeCompleted > 0 ? elapsed / Double(prioritizeCompleted) : prioritizeSecondsPerItem
+        let remaining = perItem * Double(prioritizeTotal - prioritizeCompleted) - (prioritizeCompleted > 0 ? 0 : elapsed)
+        guard remaining >= 1 else {
+            return AppLanguage.localized("todo.ai.almostDone", defaultValue: "거의 다 됐습니다…", language: .current, comment: "AI prioritization is past its estimate.")
+        }
+        return String(format: AppLanguage.localized("todo.ai.remaining", defaultValue: "약 %d초 남음", language: .current, comment: "Estimated seconds left in AI prioritization."), Int(remaining.rounded()))
     }
 
     private func appUpdateBanner(_ updateInfo: AppUpdateInfo) -> some View {
@@ -1217,8 +1351,80 @@ struct TodoListView: View {
         return settingsButtonNeedsTutorialGlow
     }
 
+    /// One menu stands in for the filter and tag chip rows when vertical space is scarce.
+    private var compactFilterMenu: some View {
+        Menu {
+            if !(horizontalSizeClass == .regular && isBoardMode) {
+                Picker(selection: Binding(
+                    get: { filter },
+                    set: { new in withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { filter = new } }
+                )) {
+                    ForEach(TodoFilter.allCases, id: \.self) { f in
+                        Text(compactFilterTitle(f)).tag(f)
+                    }
+                } label: {
+                    Text(AppLanguage.localized("todo.filter.menu", defaultValue: "필터", language: .current, comment: "Compact-height filter menu."))
+                }
+                .pickerStyle(.inline)
+            }
+            if !allTagNames.isEmpty || selectedTag != nil {
+                Picker(selection: Binding(
+                    get: { selectedTag },
+                    set: { new in withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { selectedTag = new } }
+                )) {
+                    Text(AppLanguage.localized("todo.tag.all", defaultValue: "모든 태그", language: .current, comment: "Clears the tag filter."))
+                        .tag(String?.none)
+                    ForEach(allTagNames, id: \.self) { tag in
+                        Text("#\(tag)").tag(String?.some(tag))
+                    }
+                } label: {
+                    Text(AppLanguage.localized("todo.tag.menu", defaultValue: "태그", language: .current, comment: "Compact-height tag filter section."))
+                }
+                .pickerStyle(.inline)
+            }
+        } label: {
+            // Toolbars collapse a Label to its icon; keep the current choice readable.
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease")
+                Text(compactFilterLabel)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityLabel(AppLanguage.localized("todo.filter.menu", defaultValue: "필터", language: .current, comment: "Compact-height filter menu."))
+        .accessibilityValue(compactFilterLabel)
+        .accessibilityIdentifier("todo.compactFilterMenu")
+    }
+
+    private func compactFilterTitle(_ f: TodoFilter) -> String {
+        let count = switch f {
+        case .active: activeCount
+        case .overdue: overdueCount
+        case .review: reviewCount
+        default: 0
+        }
+        return count > 0 ? "\(f.localizedTitle) \(count)" : f.localizedTitle
+    }
+
+    private var compactFilterLabel: String {
+        let base = horizontalSizeClass == .regular && isBoardMode
+            ? AppLanguage.localized("todo.tag.all", defaultValue: "모든 태그", language: .current, comment: "Clears the tag filter.")
+            : compactFilterTitle(filter)
+        guard let selectedTag else { return base }
+        return horizontalSizeClass == .regular && isBoardMode ? "#\(selectedTag)" : "\(base) · #\(selectedTag)"
+    }
+
+    /// Board mode with no tags has nothing to fold: column visibility already lives in More.
+    private var showsCompactFilterMenu: Bool {
+        isCompactHeight && (!(horizontalSizeClass == .regular && isBoardMode) || !allTagNames.isEmpty || selectedTag != nil)
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if showsCompactFilterMenu {
+            ToolbarItem(placement: .topBarLeading) {
+                compactFilterMenu
+            }
+        }
         if horizontalSizeClass == .regular || tutorial?.currentStep == .autoSort {
             ToolbarItem(placement: .topBarTrailing) {
                 #if targetEnvironment(macCatalyst)
@@ -1229,14 +1435,14 @@ struct TodoListView: View {
                     systemImage: "sparkles", accessibilityIdentifier: "todo.prioritizeButton"
                 ) {
                     tutorial?.handlePrioritizeTriggered()
-                    Task { await runPrioritize() }
+                    startPrioritize()
                 }
                 .disabled(isPrioritizing || !todos.contains { !$0.isCompleted && $0.triage == .todo })
                 .appTutorialGlow(tutorial?.currentStep == .autoSort)
                 #else
                 Button {
                     tutorial?.handlePrioritizeTriggered()
-                    Task { await runPrioritize() }
+                    startPrioritize()
                 } label: {
                     Label(
                         AppLanguage.localized("action.prioritize", defaultValue: "AI 정리", language: .current, comment: "Prioritize with AI action."),
@@ -1288,33 +1494,23 @@ struct TodoListView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                // Settings leads so it stays visible when the board options make the menu
+                // taller than a landscape phone screen.
+                Button {
+                    guard canOpenSettingsDuringTutorial else { return }
+                    NotificationCenter.default.post(name: .settingsRequested, object: nil)
+                } label: {
+                    Label(
+                        AppLanguage.localized("todo.settings.accessibilityLabel", defaultValue: "설정", language: .current, comment: "Settings button."),
+                        systemImage: "gear"
+                    )
+                    .appTutorialGlow(settingsButtonNeedsTutorialGlow)
+                }
+                .disabled(!canOpenSettingsDuringTutorial)
+                .accessibilityIdentifier("todo.settingsButton")
+
                 if horizontalSizeClass == .regular {
-                    if isBoardMode {
-                        Section(AppLanguage.localized("board.columns.title", defaultValue: "보드 컬럼 표시", language: .current, comment: "Board columns")) {
-                            Toggle(isOn: $showActiveColumn) {
-                                Label(TodoFilter.active.localizedTitle, systemImage: "play.circle")
-                            }
-                            Toggle(isOn: $showOverdueColumn) {
-                                Label(TodoFilter.overdue.localizedTitle, systemImage: "exclamationmark.circle")
-                            }
-                            Toggle(isOn: $showReviewColumn) {
-                                Label(TodoFilter.review.localizedTitle, systemImage: "tray.full")
-                            }
-                            Toggle(isOn: $showCompletedColumn) {
-                                Label(TodoFilter.completed.localizedTitle, systemImage: "checkmark.circle")
-                            }
-                        }
-
-                        Section {
-                            Toggle(isOn: $autoHideEmpty) {
-                                Label(
-                                    AppLanguage.localized("board.columns.autoHideEmpty", defaultValue: "빈 컬럼 숨기기", language: .current, comment: "Auto hide empty columns"),
-                                    systemImage: "eye.slash.circle"
-                                )
-                            }
-                        }
-                    }
-
+                    Divider()
                     Section(AppLanguage.localized("board.viewMode.title", defaultValue: "보기 방식", language: .current, comment: "View mode toggle")) {
                         Button {
                             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { isBoardMode = true }
@@ -1335,37 +1531,59 @@ struct TodoListView: View {
                         }
                     }
 
-                    if isBoardMode && !areAllColumnsVisible {
-                        Section {
-                            Button(AppLanguage.localized("board.columns.showAll", defaultValue: "모든 컬럼 표시", language: .current, comment: "Show all columns")) {
-                                withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
-                                    showActiveColumn = true
-                                    showOverdueColumn = true
-                                    showReviewColumn = true
-                                    showCompletedColumn = true
+                    // Column options fold into one submenu so the menu fits a landscape phone.
+                    if isBoardMode {
+                        Menu {
+                            Section {
+                                Toggle(isOn: $showActiveColumn) {
+                                    Label(TodoFilter.active.localizedTitle, systemImage: "play.circle")
+                                }
+                                Toggle(isOn: $showOverdueColumn) {
+                                    Label(TodoFilter.overdue.localizedTitle, systemImage: "exclamationmark.circle")
+                                }
+                                Toggle(isOn: $showReviewColumn) {
+                                    Label(TodoFilter.review.localizedTitle, systemImage: "tray.full")
+                                }
+                                Toggle(isOn: $showCompletedColumn) {
+                                    Label(TodoFilter.completed.localizedTitle, systemImage: "checkmark.circle")
                                 }
                             }
+
+                            Section {
+                                Toggle(isOn: $autoHideEmpty) {
+                                    Label(
+                                        AppLanguage.localized("board.columns.autoHideEmpty", defaultValue: "빈 컬럼 숨기기", language: .current, comment: "Auto hide empty columns"),
+                                        systemImage: "eye.slash.circle"
+                                    )
+                                }
+                            }
+
+                            if !areAllColumnsVisible {
+                                Section {
+                                    Button(AppLanguage.localized("board.columns.showAll", defaultValue: "모든 컬럼 표시", language: .current, comment: "Show all columns")) {
+                                        withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                                            showActiveColumn = true
+                                            showOverdueColumn = true
+                                            showReviewColumn = true
+                                            showCompletedColumn = true
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                AppLanguage.localized("board.columns.title", defaultValue: "보드 컬럼 표시", language: .current, comment: "Board columns"),
+                                systemImage: "rectangle.split.3x1"
+                            )
                         }
+                        .accessibilityIdentifier("todo.boardColumnsMenu")
                     }
-                    Divider()
                 }
 
-                Button {
-                    guard canOpenSettingsDuringTutorial else { return }
-                    NotificationCenter.default.post(name: .settingsRequested, object: nil)
-                } label: {
-                    Label(
-                        AppLanguage.localized("todo.settings.accessibilityLabel", defaultValue: "설정", language: .current, comment: "Settings button."),
-                        systemImage: "gear"
-                    )
-                    .appTutorialGlow(settingsButtonNeedsTutorialGlow)
-                }
-                .disabled(!canOpenSettingsDuringTutorial)
-                .accessibilityIdentifier("todo.settingsButton")
 
                 if horizontalSizeClass != .regular && tutorial?.isActive != true {
                     Button {
-                        Task { await runPrioritize() }
+                        startPrioritize()
                     } label: {
                         Label(
                             AppLanguage.localized("action.prioritize", defaultValue: "AI 정리", language: .current, comment: "Prioritize with AI action."),
@@ -1541,11 +1759,18 @@ struct TodoListView: View {
         return ReminderTiming.automaticOffset(dueDate: dueDate)
     }
 
+    /// Starts one pass and keeps a handle so the banner can cancel it.
+    private func startPrioritize() {
+        // Claim synchronously: the task body runs a turn later, so a double tap must not pass twice.
+        guard !isPrioritizing else { return }
+        isPrioritizing = true
+        prioritizeTask = Task { await runPrioritize() }
+    }
+
     private func runPrioritize() async {
         let routingDecision = BetaFeaturePolicy().routingDecision(for: .standardAnalysis)
         let activeTodos = TodoPriorityScope.candidates(from: todos)
         
-        isPrioritizing = true
         let routingName: String
         switch routingDecision {
         case .rules:
@@ -1562,10 +1787,16 @@ struct TodoListView: View {
         #if DEBUG
         print("[TodoListView] priority rules tapped, route=\(routingName), activeTodos=\(activeTodos.count)")
         #endif
+        prioritizeStartedAt = Date()
+        prioritizeCompleted = 0
+        prioritizeTotal = activeTodos.count
         withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { showPrioritizingIndicator = true }
         defer {
             isPrioritizing = false
             prioritizingProgressValue = nil
+            analyzingTodoIDs = []
+            prioritizeStartedAt = nil
+            prioritizeTask = nil
             withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) { showPrioritizingIndicator = false }
         }
 
@@ -1594,24 +1825,33 @@ struct TodoListView: View {
                             prioritizingProgressValue = total > 0 ? 0 : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.preparing", defaultValue: "%@ 준비 중…", language: .current, comment: "AI prioritization progress."), provider)
                         case .requesting(let index, let total, let title, let provider):
+                            // Per-item requests name one to-do; a batch names none, so mark every pending row.
+                            let pending = activeTodos.filter { !appliedResultIDs.contains($0.id) }
+                            let named = pending.filter { $0.title == title }
+                            analyzingTodoIDs = Set((named.isEmpty ? pending : [named[0]]).map(\.id))
                             prioritizingProgressValue = total > 0 ? Double(max(0, index - 1)) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.requesting", defaultValue: "%@ 요청 %d/%d: %@", language: .current, comment: "AI prioritization progress."), provider, index, total, title)
-                        case .received(let index, let total, let title, let provider):
+                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.thinking", defaultValue: "%@로 우선순위 판단 중…", language: .current, comment: "AI prioritization progress: engine is deciding."), provider)
+                        case .received(let index, let total, _, _):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.received", defaultValue: "%@ 응답 %d/%d: %@", language: .current, comment: "AI prioritization progress."), provider, index, total, title)
+                            prioritizingStatusText = AppLanguage.localized("todo.ai.applyingShort", defaultValue: "결과 반영 중…", language: .current, comment: "AI prioritization progress: applying results.")
                         case .fallback(let from, let to, let reason):
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.fallback", defaultValue: "%@ 실패 → %@: %@", language: .current, comment: "AI prioritization progress."), from, to, reason)
                         case .applying(let index, let total, let title):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.applying", defaultValue: "결과 적용 %d/%d: %@", language: .current, comment: "AI prioritization progress."), index, total, title)
-                        case .result(let result, let index, let total, let title):
+                        case .result(let result, let index, let total, _):
                             prioritizingProgressValue = total > 0 ? Double(index) / Double(total) : nil
-                            prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.result", defaultValue: "%@ 반영 %d/%d: %@", language: .current, comment: "AI prioritization progress."), result.engine.displayName(language: .current), index, total, title)
                             if !appliedResultIDs.contains(result.todoID) {
-                                applyPriorityResult(result, in: activeTodos)
+                                // Rows move into their new place as each result lands.
+                                withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                                    applyPriorityResult(result, in: activeTodos)
+                                }
                                 appliedResultIDs.insert(result.todoID)
+                                analyzingTodoIDs.remove(result.todoID)
+                                prioritizeCompleted = appliedResultIDs.count
                             }
                         case .completed(let finalProvider, let total):
+                            analyzingTodoIDs = []
                             prioritizingProgressValue = total > 0 ? 1 : nil
                             prioritizingStatusText = String(format: AppLanguage.localized("todo.ai.completed", defaultValue: "%@ 완료 (%d개)", language: .current, comment: "AI prioritization progress."), finalProvider, total)
                         }
@@ -1620,12 +1860,29 @@ struct TodoListView: View {
             }
             passFinished.value = true
             guard CalendarService.taskAnalysisCalendarIDs() == analysisSelection else { return }
-            for result in results where !appliedResultIDs.contains(result.todoID) {
-                applyPriorityResult(result, in: activeTodos)
-                appliedResultIDs.insert(result.todoID)
+            withAnimation(AppTheme.motion(reduceMotion: reduceMotion)) {
+                for result in results where !appliedResultIDs.contains(result.todoID) {
+                    applyPriorityResult(result, in: activeTodos)
+                    appliedResultIDs.insert(result.todoID)
+                }
             }
             // Finish only after streamed and final results survive app termination.
             try modelContext.save()
+            // Hold the finished state briefly so a fast pass reads as a result, not a flicker.
+            prioritizingProgressValue = 1
+            prioritizeCompleted = prioritizeTotal
+            analyzingTodoIDs = []
+            if let start = prioritizeStartedAt, !appliedResultIDs.isEmpty,
+               !results.contains(where: { $0.engine == .heuristic }) {
+                // Rule passes finish in milliseconds; only model passes teach the wait estimate.
+                let measured = Date().timeIntervalSince(start) / Double(appliedResultIDs.count)
+                prioritizeSecondsPerItem = prioritizeSecondsPerItem * 0.5 + measured * 0.5
+            }
+            prioritizingStatusText = String(
+                format: AppLanguage.localized("todo.ai.done", defaultValue: "정리 완료 · %d개", language: .current, comment: "AI prioritization finished."),
+                appliedResultIDs.count
+            )
+            try? await Task.sleep(for: .milliseconds(900))
         } catch is CancellationError {
             passFinished.value = true
             return

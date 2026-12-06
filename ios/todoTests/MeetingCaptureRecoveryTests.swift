@@ -1,11 +1,17 @@
 import AVFoundation
+import CoreMedia
+import Speech
 import SwiftData
 import Testing
 @testable import todo
 
-@Suite("Meeting capture recovery")
-@MainActor
-struct MeetingCaptureRecoveryTests {
+extension CloudSyncIsolationTests {
+    @Suite("Meeting capture recovery")
+    @MainActor
+    struct MeetingCaptureRecoveryTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingCaptureRecoveryTests {
     @Test("recovery marker validates audio and persists once after retry")
     func persistsOnlyAfterSuccessfulSave() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("meeting-recovery-\(UUID().uuidString)", isDirectory: true)
@@ -53,6 +59,89 @@ struct MeetingCaptureRecoveryTests {
         #expect(persisted.first?.audioManifest == manifest)
         #expect(MeetingCaptureRecoveryStore.scan(rootURL: root).recoveries.isEmpty)
     }
+
+    @Test("deferred saved-audio recovery marker remains until transcript commit")
+    func deferredRecoveryRetainsMarkerUntilTranscriptCommit() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeting-deferred-recovery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try makeRecovery(root: root, meetingID: UUID().uuidString.lowercased())
+        let recovery = PendingMeetingCaptureRecovery(
+            meetingID: original.meetingID,
+            languageTag: original.languageTag,
+            timezoneIdentifier: original.timezoneIdentifier,
+            manifest: original.manifest,
+            provisionalResult: original.provisionalResult,
+            errorMessage: original.errorMessage,
+            deferredTranscription: true
+        )
+        try MeetingCaptureRecoveryStore.write(recovery, rootURL: root)
+        let configuration = ModelConfiguration(
+            schema: AppDataContainer.meetingSchema,
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: .none
+        )
+        let container = try ModelContainer(for: AppDataContainer.meetingSchema, configurations: configuration)
+        let context = ModelContext(container)
+
+        try MeetingCaptureRecoveryPersister.persist(recovery, in: context, rootURL: root)
+        let record = try #require(context.fetch(FetchDescriptor<MeetingRecord>()).first)
+        #expect(record.asrSource == .savedAudio)
+        #expect(record.status == .transcriptFinalizationFailed)
+        #expect(MeetingCaptureRecoveryStore.scan(rootURL: root).recoveries.map(\.meetingID) == [recovery.meetingID])
+
+        let transcript = MeetingResult(segments: [
+            MeetingSegment(id: "apple-retry", startMs: 0, endMs: 1_000, text: "Recovered transcript")
+        ])
+        try MeetingRecordCommitter.persist(record: record, save: { try context.save() }) {
+            try record.replaceTranscriptionBase(transcript, status: .ready, source: .apple)
+        }
+        try MeetingCaptureRecoveryStore.remove(meetingID: recovery.meetingID, rootURL: root)
+        #expect(record.status == .ready)
+        #expect(record.asrSource == .apple)
+        #expect(MeetingCaptureRecoveryStore.scan(rootURL: root).recoveries.isEmpty)
+    }
+    @Test("Apple saved-audio retry consumes FLAC and commits transcript")
+    func appleSavedAudioRetryCommitsTranscript() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meeting-apple-retry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try makeRecovery(root: root, meetingID: UUID().uuidString.lowercased())
+        let recovery = PendingMeetingCaptureRecovery(
+            meetingID: original.meetingID,
+            languageTag: original.languageTag,
+            timezoneIdentifier: original.timezoneIdentifier,
+            manifest: original.manifest,
+            provisionalResult: original.provisionalResult,
+            errorMessage: original.errorMessage,
+            deferredTranscription: true
+        )
+        try MeetingCaptureRecoveryStore.write(recovery, rootURL: root)
+        let configuration = ModelConfiguration(
+            schema: AppDataContainer.meetingSchema,
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: .none
+        )
+        let container = try ModelContainer(for: AppDataContainer.meetingSchema, configurations: configuration)
+        let context = ModelContext(container)
+        try MeetingCaptureRecoveryPersister.persist(recovery, in: context, rootURL: root)
+        let record = try #require(context.fetch(FetchDescriptor<MeetingRecord>()).first)
+        let service = MeetingTranscriptRetryService(
+            transcriptionSessionFactory: RecoveryRetryFactory(),
+            rootURL: root
+        )
+
+        let committed = try await service.retranscribeAndCommit(
+            record: record, context: context, expectedSource: record.persistenceSnapshot()
+        )
+
+        #expect(committed)
+        #expect(record.status == .ready)
+        #expect(record.asrSource == .apple)
+        #expect(record.result?.segments.map(\.text) == ["Recovered transcript"])
+    }
+
+
 
     @Test("minute-long capture with tap-sized chunks survives FLAC recovery validation")
     func minuteLongCaptureCanBeRecovered() throws {
@@ -476,3 +565,35 @@ struct MeetingCaptureRecoveryTests {
 }
 
 private enum RecoveryTestError: Error { case saveFailed }
+private struct RecoveryRetryFactory: MeetingTranscriptionSessionFactory {
+    func make(languageTag: String, purpose: MeetingTranscriptionPurpose) async throws -> any MeetingTranscriptionSession {
+        RecoveryRetrySession()
+    }
+}
+
+private final class RecoveryRetrySession: MeetingTranscriptionSession, @unchecked Sendable {
+    let backend: MeetingTranscriptionBackend = .speechTranscriber
+    let inputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                    channels: 1, interleaved: true)!
+    let results: AsyncThrowingStream<MeetingTranscriptionResult, Error>
+    private let continuation: AsyncThrowingStream<MeetingTranscriptionResult, Error>.Continuation
+
+    init() {
+        let stream = AsyncThrowingStream<MeetingTranscriptionResult, Error>.makeStream()
+        results = stream.stream
+        continuation = stream.continuation
+    }
+
+    func analyze(_ input: AsyncStream<AnalyzerInput>) async throws {
+        for await _ in input { try Task.checkCancellation() }
+        continuation.yield(MeetingTranscriptionResult(
+            range: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1)),
+            text: AttributedString("Recovered transcript"), alternatives: [],
+            isFinal: true, confidence: nil
+        ))
+        continuation.finish()
+    }
+
+    func cancel() async { continuation.finish() }
+}
+

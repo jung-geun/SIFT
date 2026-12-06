@@ -523,9 +523,13 @@ struct MeetingDiarizationCommitTests {
     private enum CommitTestError: Error { case saveFailed }
 }
 
-@Suite("Meeting diarization pending passes", .timeLimit(.minutes(1)))
-@MainActor
-struct MeetingDiarizationPendingTests {
+extension CloudSyncIsolationTests {
+    @Suite("Meeting diarization pending passes", .timeLimit(.minutes(1)))
+    @MainActor
+    struct MeetingDiarizationPendingTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingDiarizationPendingTests {
     private func fixture(seeded: Bool = true) throws -> (ModelContext, MeetingRecord) {
         let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
         let container = try ModelContainer(for: AppDataContainer.meetingSchema, configurations: config)

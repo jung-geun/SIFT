@@ -10,6 +10,31 @@ description: Nuevas funciones, mejoras y correcciones de errores de cada versió
 
 # Novedades
 
+<a id="version-1-0-19"></a>
+## 1.0.19
+
+### Reuniones, tareas y sincronización
+
+- La transcripción en vivo se elige por reunión en la tarjeta Nueva reunión (desactivada por defecto; se recuerda la última elección). Si está desactivada o no es compatible, el audio guardado se transcribe al detener y las reuniones largas siguen fluidas.
+- Las tareas completadas ya no se eliminan por el tamaño de la base de datos, y iCloud y el buzón repiten menos trabajo innecesario.
+
+### Correo
+
+- Las hojas de aprobación ya no aparecen por la sincronización automática ni al activar la app. Abre la solicitud desde su cápsula para aprobarla; los dispositivos con Face ID se autentican con Face ID o el código del dispositivo.
+- Las bandejas de Gmail se revisan automáticamente cada 10 minutos. Cada instalación de la app lee como máximo 6 elementos por 60 segundos móviles entre listas, cuerpos y comprobaciones de conexión; las lecturas automáticas usan solo 4 y dejan 2 plazas para consultas manuales. El límite de 6 es propio de la app, no un límite IMAP publicado por Google. Las consultas manuales en Ajustes omiten el intervalo automático de 10 minutos, pero respetan el tope por minuto.
+- La contraseña IMAP aprobada permanece en la memoria de la app durante las reconexiones de la misma cuenta, así que no se repite la solicitud de aprobación del llavero. Se descarta al desconectar, cambiar de cuenta o ante un rechazo permanente de inicio de sesión, y las sesiones inactivas se mantienen con NOOP cada 240 segundos.
+
+<a id="version-1-0-18"></a>
+## 1.0.18
+
+### Lista de tareas, iCloud, reuniones e IA
+
+- Ahora se muestra el número de tareas en curso y los recordatorios solo se reprograman cuando cambian datos relevantes.
+- La confirmación para guardar todos los datos compatibles en iCloud aparece en una hoja desplazable, con menos detalles de error innecesarios.
+- Los cambios simultáneos de iCloud se combinan campo por campo y se normalizan las rutas de archivos sincronizados.
+- La búsqueda de tareas y correos sigue disponible mientras el almacenamiento de reuniones está bloqueado; se vuelve a abrir al desbloquearlo.
+- Se mejoraron el progreso de la priorización con IA y la puntuación de vencimientos, además de los editores y el diseño horizontal.
+
 <a id="version-1-0-17"></a>
 ## 1.0.17
 

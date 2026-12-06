@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
+import OSLog
 import Speech
 
 
@@ -12,6 +13,8 @@ struct MeetingLiveCaptureTrack: Identifiable, Equatable {
     let recordedAudioSamples: Int64
     let recordedAudioPartCount: Int
     let liveTranscriptRows: [MeetingLiveTranscriptRow]
+    /// Where `liveTranscriptRows` changed, so consumers rebuild only that tail.
+    var liveTranscriptRowChanges = MeetingLiveRowChangeLog()
     let liveSpeakerOrdinals: [String: Int]
     let liveSpeakerPhase: MeetingCaptureCoordinator.LiveSpeakerPhase
     let liveTranscriptionWarning: String?
@@ -22,6 +25,38 @@ struct MeetingLiveCaptureTrack: Identifiable, Equatable {
         let kind = sourceKind.displayName()
         guard let label = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else { return kind }
         return "\(kind) · \(label)"
+    }
+}
+
+/// Bounded history of the first changed live row per update. A consumer that
+/// skipped snapshots still learns the earliest row it must rebuild; when its
+/// version predates the history it rebuilds everything.
+struct MeetingLiveRowChangeLog: Equatable {
+    static let capacity = 256
+    private(set) var version: UInt64 = 0
+    private var versions: [UInt64] = []
+    private var starts: [Int] = []
+
+    mutating func record(from row: Int) {
+        version &+= 1
+        versions.append(version)
+        starts.append(row)
+        if versions.count > Self.capacity {
+            versions.removeFirst()
+            starts.removeFirst()
+        }
+    }
+
+    /// nil when nothing changed after `seen`; otherwise the first row that may differ.
+    func firstChangedRow(since seen: UInt64) -> Int? {
+        guard seen != version else { return nil }
+        guard seen < version, let oldest = versions.first, oldest <= seen &+ 1 else { return 0 }
+        var first = Int.max
+        for index in versions.indices.reversed() {
+            guard versions[index] > seen else { break }
+            first = min(first, starts[index])
+        }
+        return first
     }
 }
 
@@ -86,10 +121,14 @@ final class MeetingCaptureTrackSession {
     private(set) var audioError: Error?
     private(set) var artifact: MeetingCaptureTrackArtifact?
     private(set) var finalized = false
-    private var entries: [LiveTranscriptEntry] = []
+    /// Reads the reducer's storage directly; a second copy would be duplicated on
+    /// every result once the reducer mutates again.
+    private var entries: [LiveTranscriptEntry] { reducer.entries }
+    private static let latencyLog = Logger(subsystem: "pieroot.todo", category: "MeetingLiveLatency")
     private var reducer = LiveTranscriptReducer()
     private var rowBuilder = MeetingLiveTranscriptRowBuilder()
     private var rows: [MeetingLiveTranscriptRow] = []
+    private var rowChanges = MeetingLiveRowChangeLog()
     private var samples: Int64 = 0
     private var partCount = 0
     private var transcriptionWarning: String?
@@ -138,6 +177,7 @@ final class MeetingCaptureTrackSession {
             meetingID: meetingID, sourceKind: sourceKind, sourceLabel: sourceLabel,
             sessionStartSample: sessionStartSample, recordedAudioSamples: samples,
             recordedAudioPartCount: partCount, liveTranscriptRows: rows,
+            liveTranscriptRowChanges: rowChanges,
             liveSpeakerOrdinals: timeline?.ordinals ?? [:], liveSpeakerPhase: phase,
             liveTranscriptionWarning: transcriptionWarning, liveDiarizationWarning: diarizationWarning
         )
@@ -156,7 +196,7 @@ final class MeetingCaptureTrackSession {
         if deferTranscription || automaticLanguageDetection {
             transcriptionWarning = automaticLanguageDetection
                 ? MeetingLanguageCopy.text("meeting.languages.automaticDeferred", "Automatic mode saves audio without live transcription. Whisper detects each source’s language and transcribes after Stop.")
-                : MeetingLanguageCopy.text("meeting.languages.deferred", "This language uses Whisper after recording stops. Original audio is saved; live Apple transcription is unavailable for this selection.")
+                : MeetingLanguageCopy.text("meeting.languages.savedAudioDeferred", "Saved audio will be transcribed after recording stops.")
             changed()
             await prepareSpeakers(enabled: diarizationEnabled, groupID: groupID)
             return
@@ -293,6 +333,7 @@ final class MeetingCaptureTrackSession {
     }
 
     private func accept(_ result: MeetingTranscriptionResult) {
+        let began = ContinuousClock.now
         let start = max(0, Int64((result.range.start.seconds * 1_000).rounded(.down)))
         let end = max(start + 1, Int64((CMTimeRangeGetEnd(result.range).seconds * 1_000).rounded(.down)))
         let range = result.range
@@ -300,13 +341,26 @@ final class MeetingCaptureTrackSession {
             id: "\(range.start.value):\(range.start.timescale):\(range.duration.value):\(range.duration.timescale)",
             startMs: start, endMs: end, text: String(result.text.characters), confidence: result.confidence,
             timedRuns: MeetingTimedTextRun.extract(from: result.text, startMs: start, endMs: end), isFinal: result.isFinal)
-        reducer.replace(entry)
-        entries = reducer.entries
-        refreshRows()
+        let changedEntry = reducer.replace(entry)
+        refreshRows(changedEntry: changedEntry)
+        // Timing only, never transcript text. capturedMs advances in 4,000-sample
+        // steps, so captured-minus-end is an upper bound that also grows in pauses.
+        let capturedMs = samples * 1_000 / Int64(MeetingMediaTimeline.sampleRate)
+        let elapsed = (ContinuousClock.now - began).components
+        let acceptMicros = elapsed.seconds * 1_000_000 + elapsed.attoseconds / 1_000_000_000_000
+        Self.latencyLog.debug("""
+            source=\(self.sourceKind.rawValue, privacy: .public) final=\(result.isFinal, privacy: .public) \
+            endMs=\(end, privacy: .public) capturedMs=\(capturedMs, privacy: .public) \
+            entries=\(self.reducer.entries.count, privacy: .public) acceptMicros=\(acceptMicros, privacy: .public)
+            """)
     }
 
-    private func refreshRows() {
-        rows = rowBuilder.rows(for: entries, timeline: timeline)
+    private func refreshRows(changedEntry: Int? = nil) {
+        let update = rowBuilder.update(entries: reducer.entries, changedFrom: changedEntry, timeline: timeline)
+        if let first = update.firstChangedRow {
+            rows = update.rows
+            rowChanges.record(from: first)
+        }
         changed()
     }
 

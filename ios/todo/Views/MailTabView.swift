@@ -521,8 +521,10 @@ struct MailTabView: View {
     }
 
     private var validCachedInboxEmails: [EmailMessage] {
-        cachedInboxEmails.filter {
-            cachedProviderAccess.permits(
+        // Resolve account access once: it reads UserDefaults and must not run per email.
+        let access = cachedProviderAccess
+        return cachedInboxEmails.filter {
+            access.permits(
                 provider: $0.provider,
                 sourceAccountNamespace: $0.sourceAccountNamespace
             )
@@ -576,13 +578,15 @@ struct MailTabView: View {
 
     private var selectedEmails: [EmailMessage] {
         guard let selectedProvider else { return [] }
+        let pendingIDs = pendingTrashQueue.pendingEmailIDs
         let visible = selectedProviderEmails.filter {
-            !pendingTrashQueue.pendingEmailIDs.contains($0.localListID)
+            !pendingIDs.contains($0.localListID)
         }
         switch selectedProvider {
         case .gmail:
+            let category = viewState.selectedGmailCategory
             return visible.filter {
-                $0.gmailInboxCategories.contains(viewState.selectedGmailCategory)
+                $0.gmailInboxCategories.contains(category)
             }
         case .outlook:
             return visible
@@ -975,6 +979,7 @@ struct MailTabView: View {
 
     @ViewBuilder
     private var mailboxRows: some View {
+        let emails = selectedEmails
         if !selectedPagingState.hasLoadedInitialPage
             && selectedPagingState.isLoadingPage
             && selectedProviderEmails.isEmpty {
@@ -997,7 +1002,7 @@ struct MailTabView: View {
             } actions: {
                 pageRetryButton
             }
-        } else if selectedEmails.isEmpty {
+        } else if emails.isEmpty {
             VStack(spacing: 16) {
                 ContentUnavailableView(
                     "이 분류에 불러온 메일이 없습니다.",
@@ -1009,7 +1014,7 @@ struct MailTabView: View {
             }
         } else {
             List {
-                ForEach(selectedEmails, id: \.localListID) { email in
+                ForEach(emails, id: \.localListID) { email in
                     MailMailboxRow(
                         email: email,
                         onOpen: { selectedEmail = MailDetailSelection(email) },
@@ -1028,7 +1033,7 @@ struct MailTabView: View {
                     .onAppear {
                         guard Self.shouldTriggerTopSync(
                             emailID: email.localListID,
-                            firstEmailID: selectedEmails.first?.localListID,
+                            firstEmailID: emails.first?.localListID,
                             authenticationState: authenticationState,
                             hasLoadedInitialPage: selectedPagingState.hasLoadedInitialPage,
                             hasProvider: selectedProvider != nil
@@ -1036,7 +1041,7 @@ struct MailTabView: View {
                         Task {
                             await MailboxIncrementalSyncCoordinator.shared.sync(
                                 provider: selectedProvider,
-                                minimumInterval: MailboxPagingPolicy.updatesMinimumInterval
+                                minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: selectedProvider)
                             )
                         }
                     }
@@ -1385,8 +1390,9 @@ struct MailTabView: View {
     }
 
     private func deleteEmails(at offsets: IndexSet) {
+        let emails = selectedEmails
         let targets = offsets.compactMap {
-            selectedEmails.indices.contains($0) ? selectedEmails[$0] : nil
+            emails.indices.contains($0) ? emails[$0] : nil
         }
         Task { await trashEmails(targets) }
     }

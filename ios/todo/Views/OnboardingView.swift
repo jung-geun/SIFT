@@ -10,6 +10,8 @@ struct OnboardingView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// Symbols differ in height; a shared icon box keeps every persona card the same height.
+    @ScaledMetric(relativeTo: .title) private var personaIconHeight: CGFloat = 36
     @Query(sort: \Persona.updatedAt, order: .reverse) private var personas: [Persona]
     @AppStorage("pieroot.todo.hasOnboarded") private var hasOnboarded = false
 
@@ -141,6 +143,7 @@ struct OnboardingView: View {
                 Image(systemName: type.systemImage)
                     .font(.title)
                     .foregroundStyle(.secondary)
+                    .frame(height: personaIconHeight)
                 Text(type.displayName)
                     .font(.headline)
                     .foregroundStyle(.primary)

@@ -70,8 +70,11 @@ struct TodoDetailView: View {
                 }
             }
             prioritySection
-            remindersSection
-            calendarSection
+            // Reminders and calendar export depend on a deadline; reveal them only once one exists.
+            if draft.dueDate != nil {
+                remindersSection
+                calendarSection
+            }
             tagSection
             metaSection
             #if targetEnvironment(macCatalyst)
@@ -104,7 +107,8 @@ struct TodoDetailView: View {
         ))
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
-        // Drag-down dismissal is allowed: edits live in `draft` until Save, so closing reverts them.
+        // Unsaved edits block drag-down so they are never discarded silently; Cancel offers save or discard.
+        .interactiveDismissDisabled(hasPendingChanges)
         .toolbar {
             #if targetEnvironment(macCatalyst)
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -382,39 +386,33 @@ struct TodoDetailView: View {
 
     private var remindersSection: some View {
         Section {
-            if draft.dueDate == nil {
-                Text("마감 시각을 설정해야 알림을 추가할 수 있습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(draft.reminderOffsets, id: \.self) { offset in
-                    HStack {
-                        Image(systemName: "bell.fill")
-                            .foregroundStyle(.secondary)
-                        Text(offsetLabel(offset))
-                        Spacer()
-                        Button(role: .destructive) {
-                            removeOffset(offset)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(Text("삭제"))
-                        .accessibilityValue(offsetLabel(offset))
+            ForEach(draft.reminderOffsets, id: \.self) { offset in
+                HStack {
+                    Image(systemName: "bell.fill")
+                        .foregroundStyle(.secondary)
+                    Text(offsetLabel(offset))
+                    Spacer()
+                    Button(role: .destructive) {
+                        removeOffset(offset)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(Text("삭제"))
+                    .accessibilityValue(offsetLabel(offset))
                 }
+            }
 
-                Menu {
-                    ForEach(NotificationService.presetOffsets, id: \.offset) { preset in
-                        if !draft.reminderOffsets.contains(preset.offset) {
-                            Button(preset.label) { addOffset(preset.offset) }
-                        }
+            Menu {
+                ForEach(NotificationService.presetOffsets, id: \.offset) { preset in
+                    if !draft.reminderOffsets.contains(preset.offset) {
+                        Button(preset.label) { addOffset(preset.offset) }
                     }
-                } label: {
-                    Label("알림 추가", systemImage: "plus")
                 }
+            } label: {
+                Label("알림 추가", systemImage: "plus")
             }
         } header: {
             Text("알림")
@@ -428,11 +426,7 @@ struct TodoDetailView: View {
 
     private var calendarSection: some View {
         Section("캘린더 연동") {
-            if draft.dueDate == nil {
-                Text("마감 시각을 설정해야 캘린더에 등록할 수 있습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if CalendarService.shared.isAuthorized {
+            if CalendarService.shared.isAuthorized {
                 Toggle(isOn: $draft.calendarLinked) {
                     Label(
                         draft.calendarLinked ? AppLanguage.localized("todo.detail.calendarLinked", defaultValue: "Added to Calendar", language: .current, comment: "Calendar toggle label when linked.") : AppLanguage.localized("todo.detail.calendarLink", defaultValue: "Add to Calendar", language: .current, comment: "Calendar toggle label when unlinked."),

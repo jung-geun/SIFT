@@ -194,6 +194,19 @@ final class MailboxLocalStore {
         into context: ModelContext,
         resetNamespace: String? = nil
     ) throws -> Set<EmailMessageKey> {
+        // Most foreground polls return an empty delta. Such a page changes no rows, so skip
+        // fetching and snapshotting every cached row (bodies included). Still commit, so a save
+        // failure keeps gating the caller's cursor advancement exactly as before.
+        let reconcilesNamespace = page.requiresInboxReconcile && resetNamespace != nil
+        if page.messages.isEmpty, page.removedMessageKeys.isEmpty, !reconcilesNamespace, !context.hasChanges {
+            do {
+                try saveContext(context)
+            } catch {
+                context.rollback()
+                throw error
+            }
+            return []
+        }
         let originalRows = try context.fetch(FetchDescriptor<EmailMessage>())
         let originalStates = Dictionary(uniqueKeysWithValues: originalRows.map { (ObjectIdentifier($0), EmailState($0)) })
         // IMAP UIDVALIDITY can re-key the same Gmail message. Preserve app-viewed
@@ -291,9 +304,8 @@ final class MailboxLocalStore {
     /// Viewing affects only local attention state; it does not enqueue provider mutations.
     func markViewedInApp(_ email: EmailMessage, in context: ModelContext) throws {
         guard !email.hasBeenViewedInApp else { return }
-        email.hasBeenViewedInApp = true
         do {
-            try saveContext(context)
+            try saveDeviceLocal(in: context) { email.hasBeenViewedInApp = true }
         } catch {
             email.hasBeenViewedInApp = false
             throw error
@@ -397,14 +409,26 @@ final class MailboxLocalStore {
         pendingStore.remove(applied)
     }
 
+    /// Saves a change to fields the cloud envelope never carries. The save is
+    /// marked device-local only if nothing else was pending in this context, so
+    /// an unrelated portable edit riding along is still synchronized.
+    private func saveDeviceLocal(in context: ModelContext, _ change: () -> Void) throws {
+        let deviceLocalOnly = !context.hasChanges
+        change()
+        guard deviceLocalOnly else { return try saveContext(context) }
+        let author = context.author
+        context.author = CloudModelCodec.deviceLocalSaveAuthor
+        defer { context.author = author }
+        try saveContext(context)
+    }
+
     func recordBodyFetchAttempt(
         for email: EmailMessage,
         at date: Date,
         in context: ModelContext
     ) throws {
-        email.lastBodyFetchAttemptAt = date
         do {
-            try saveContext(context)
+            try saveDeviceLocal(in: context) { email.lastBodyFetchAttemptAt = date }
         } catch {
             context.rollback()
             throw error

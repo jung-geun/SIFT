@@ -30,6 +30,19 @@ final class TodoListOrderingTests: XCTestCase {
         XCTAssertNil(undated.dueDate)
     }
 
+    func testActiveCountIncludesOverdueTasksButExcludesReviewAndCompletedTasks() {
+        let active = Todo(title: "Active")
+        active.triageStatus = TodoTriage.todo.rawValue
+        let overdue = Todo(title: "Overdue", dueDate: Date().addingTimeInterval(-60))
+        overdue.triageStatus = TodoTriage.todo.rawValue
+        let review = Todo(title: "Review")
+        review.triageStatus = TodoTriage.review.rawValue
+        let completed = Todo(title: "Completed")
+        completed.isCompleted = true
+
+        XCTAssertEqual(TodoListOrdering.activeCount(from: [active, overdue, review, completed]), 2)
+    }
+
     func testManualPriorityBreaksEqualDeadlineTiesWithoutOverridingSoonerDeadline() {
         let soon = Date(timeIntervalSince1970: 3_000_000_000)
         let later = Date(timeIntervalSince1970: 3_100_000_000)

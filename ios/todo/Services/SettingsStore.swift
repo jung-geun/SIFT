@@ -24,6 +24,7 @@ final class SettingsStore: ObservableObject {
     nonisolated static let betaSelectedProviderKey = "pieroot.todo.beta.selectedProvider"
     nonisolated static let betaLegacySelectionMigratedKey = "pieroot.todo.beta.legacySelectionMigrated.v1"
     nonisolated static let localModelFallbackEnabledKey = "pieroot.todo.beta.localModelFallbackEnabled"
+    nonisolated static let meetingLiveTranscriptionKey = "pieroot.todo.meetingLiveTranscriptionEnabled"
 
 
     nonisolated static func betaProviderEnabled(_ provider: BetaProvider) -> Bool {
@@ -138,6 +139,7 @@ final class SettingsStore: ObservableObject {
             Self.meetingAutoRefineKey,
             Self.betaMeetingDiarizationEnabledKey,
             Self.betaMeetingAdvancedTranscriptionEnabledKey,
+            Self.meetingLiveTranscriptionKey,
             Self.betaLayaEnabledKey,
             Self.betaSelectedProviderKey,
             Self.betaLegacySelectionMigratedKey,
@@ -200,6 +202,11 @@ final class SettingsStore: ObservableObject {
     var effectiveMeetingDiarizationEnabled: Bool {
         meetingDiarizationEnabled
     }
+    var meetingLiveTranscriptionEnabled: Bool {
+        get { get(Self.meetingLiveTranscriptionKey, defaultValue: false) }
+        set { set(Self.meetingLiveTranscriptionKey, value: newValue) }
+    }
+
 
     /// Opt-in for saved-audio Whisper transcription after Apple live results are
     /// persisted. Full storage carries the choice, never the model files.

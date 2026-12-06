@@ -84,9 +84,9 @@ enum MeetingCaptureRecoveryStore {
         guard try !MeetingDeletionFence.isDeleted(meetingID: meetingID, parentMeetingID: parentMeetingID, rootURL: rootURL) else {
             throw RecoveryError.invalidManifest
         }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         let parent = try meetingDirectory(meetingID: meetingID, rootURL: root)
-        let directory = directoryURL.standardizedFileURL.resolvingSymlinksInPath()
+        let directory = directoryURL.canonicalFileURL
         guard meetingID != parentMeetingID, sessionStartSample >= 0,
               sessionStartSample < MeetingMediaTimeline.maximumSamples,
               isDescendant(directory, of: parent), isDescendant(parent, of: root) else {
@@ -149,8 +149,8 @@ enum MeetingCaptureRecoveryStore {
         } else if recovery.sourceKind != nil || recovery.sourceLabel != nil || recovery.sessionStartSample != nil {
             throw RecoveryError.invalidManifest
         }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
-        let directory = markerDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
+        let directory = markerDirectory.canonicalFileURL
         guard directory.path == (try meetingDirectory(meetingID: recovery.meetingID, rootURL: root)).path,
               isDescendant(directory, of: root) else {
             throw RecoveryError.invalidPath
@@ -193,7 +193,7 @@ enum MeetingCaptureRecoveryStore {
             else {
                 throw RecoveryError.invalidPartMetadata
             }
-            let partURL = audioDirectory.appendingPathComponent(part.fileName).standardizedFileURL.resolvingSymlinksInPath()
+            let partURL = audioDirectory.appendingPathComponent(part.fileName).canonicalFileURL
             guard isDescendant(partURL, of: audioDirectory) else { throw RecoveryError.invalidPath }
             let file = try AVAudioFile(forReading: partURL)
             try Task.checkCancellation()
@@ -225,7 +225,7 @@ enum MeetingCaptureRecoveryStore {
     static func scan(
         rootURL: URL = AppDataContainer.meetingDirectory()
     ) -> MeetingCaptureRecoveryScan {
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         guard let directories = try? FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -347,9 +347,9 @@ enum MeetingCaptureRecoveryStore {
         guard active.parentMeetingID != active.meetingID, active.sessionStartSample >= 0,
               active.sessionStartSample < MeetingMediaTimeline.maximumSamples else { throw RecoveryError.invalidManifest }
         _ = try relativeAudioComponents(active.relativeDirectory, meetingID: active.meetingID)
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         let audio = root.appendingPathComponent(active.relativeDirectory, isDirectory: true)
-            .standardizedFileURL.resolvingSymlinksInPath()
+            .canonicalFileURL
         guard isDescendant(audio, of: expected) else { throw RecoveryError.invalidPath }
         let files = try FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("part-") && $0.pathExtension == "flac" }
@@ -446,7 +446,7 @@ enum MeetingCaptureRecoveryStore {
     private static func meetingDirectory(meetingID: String, rootURL: URL) throws -> URL {
         try MeetingCanonicalID.validateMeetingID(meetingID)
         guard rootURL.isFileURL else { throw RecoveryError.invalidPath }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         let expected = root.appendingPathComponent(meetingID, isDirectory: true).standardizedFileURL
         guard expected.resolvingSymlinksInPath().path == expected.path else { throw RecoveryError.invalidPath }
         return expected
@@ -479,7 +479,7 @@ enum MeetingCaptureRecoveryStore {
             parentMeetingID: parentMeetingID, sourceKind: track.sourceKind,
             sourceLabel: track.sourceLabel, sessionStartSample: track.sessionStartSample)
         try validate(recovery, markerDirectory: root.appendingPathComponent(track.meetingID), rootURL: root)
-        return root.standardizedFileURL.resolvingSymlinksInPath()
+        return root.canonicalFileURL
     }
 
     private static func isDescendant(_ child: URL, of parent: URL) -> Bool {
@@ -735,10 +735,12 @@ enum MeetingCaptureRecoveryPersister {
             if insertedParent, let parent { context.delete(parent) }
             throw error
         }
-        try MeetingCaptureRecoveryStore.remove(
-            meetingID: recovery.meetingID,
-            rootURL: rootURL
-        )
+        if committed || !(recovery.deferredTranscription == true || recovery.automaticLanguageDetection) {
+            try MeetingCaptureRecoveryStore.remove(
+                meetingID: recovery.meetingID,
+                rootURL: rootURL
+            )
+        }
     }
 
     private static func isCommittedPhaseTwo(

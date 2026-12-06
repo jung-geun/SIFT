@@ -20,9 +20,13 @@ private actor SuspendedOfflineASR {
     }
 }
 
-@Suite("Meeting offline ASR commit", .timeLimit(.minutes(1)))
-@MainActor
-struct MeetingOfflineOrchestratorTests {
+extension CloudSyncIsolationTests {
+    @Suite("Meeting offline ASR commit", .timeLimit(.minutes(1)))
+    @MainActor
+    struct MeetingOfflineOrchestratorTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingOfflineOrchestratorTests {
     private enum TestError: Error, Equatable { case inference, save }
 
     private func fixture(status: MeetingStatus = .ready) throws -> (ModelContext, MeetingRecord, MeetingResult) {

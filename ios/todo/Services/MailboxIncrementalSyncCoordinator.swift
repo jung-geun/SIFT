@@ -8,15 +8,16 @@ import SwiftData
 /// (`MailboxPagingState.nextCursor`, driven from `MailTabView`). Local action
 /// analysis consumes durable complete bodies, never a second network cursor.
 /// This coordinator keeps local mailbox metadata and a bounded
-/// backlog of complete bodies current independently of AI analysis: on independent
-/// 45-second foreground lanes and opportunistic, OS-bounded background refresh.
-///
+/// backlog of complete bodies independently: Gmail discovery runs every 10 minutes,
+/// while automatic body hydration uses a separate, rate-limited lane.
+
 /// A durable per-provider cursor is only advanced after every local commit for that
 /// page succeeds, so a crash, save failure, or thrown provider error always leaves the
 /// previous cursor intact — the same page is safely replayed on the next attempt.
 @MainActor
 final class MailboxIncrementalSyncCoordinator {
     static let shared = MailboxIncrementalSyncCoordinator()
+    private static let gmailLastDiscoveryAttemptPrefix = "pieroot.todo.mailbox.gmail.lastDiscovery.v1."
 
     private let cursorStore: MailboxUpdateCursorStore
     private let localStore: MailboxLocalStore
@@ -37,6 +38,7 @@ final class MailboxIncrementalSyncCoordinator {
         let id: UUID
         let namespace: String
         let backgroundOnly: Bool
+        let forceDiscovery: Bool
         let task: Task<Bool, Never>
     }
     private var turns: [LaneKey: Turn] = [:]
@@ -97,19 +99,29 @@ final class MailboxIncrementalSyncCoordinator {
                 pollTasks.append(Task { @MainActor [weak self] in
                     while !Task.isCancelled {
                         guard let self else { return }
+                        var discoverySucceeded = true
                         if hydrateBodies {
                             _ = await self.prefetchBodies(provider: provider)
                         } else {
-                            _ = await self.discover(
+                            discoverySucceeded = await self.discover(
                                 provider: provider,
-                                minimumInterval: MailboxPagingPolicy.updatesMinimumInterval
+                                minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: provider)
                             )
                             if let namespace = self.namespace(for: provider) {
                                 self.enqueueAnalysis(provider, namespace)
                             }
                         }
                         guard !Task.isCancelled else { return }
-                        try? await Task.sleep(for: .seconds(MailboxPagingPolicy.pollInterval))
+                        let interval = hydrateBodies || provider == .outlook
+                            ? MailboxPagingPolicy.pollInterval
+                            : MailboxPagingPolicy.gmailDiscoveryMinimumInterval
+                        let delay = hydrateBodies || provider == .outlook
+                            ? interval
+                            : self.nextGmailDiscoveryPollDelay(discoverySucceeded: discoverySucceeded)
+                        if delay > 0 {
+                            try? await Task.sleep(for: .seconds(delay))
+                        }
+
                     }
                 })
             }
@@ -122,6 +134,34 @@ final class MailboxIncrementalSyncCoordinator {
         EmailAutomationOrchestrator.shared.stopForegroundProcessing()
     }
 
+    func remainingDiscoveryInterval(for provider: MailProvider, interval: TimeInterval) -> TimeInterval {
+        guard provider == .gmail,
+              let namespace = namespace(for: provider) else { return interval }
+        let attemptKey = "\(provider.rawValue):\(namespace)"
+        let persistedKey = Self.gmailLastDiscoveryAttemptPrefix + namespace
+        let persistedAttempt = defaults.object(forKey: persistedKey) as? Date
+        let lastAttempt = [lastAttempt[attemptKey], persistedAttempt].compactMap { $0 }.max()
+        let currentTime = now()
+        let readinessRetryAt = readinessFailures[attemptKey]?.retryAt
+        let readinessDelay = readinessRetryAt.map {
+            max(0, $0.timeIntervalSince(currentTime))
+        } ?? 0
+        guard let lastAttempt else { return max(interval, readinessDelay) }
+        let cadenceDelay = max(0, interval - currentTime.timeIntervalSince(lastAttempt))
+        return max(cadenceDelay, readinessDelay)
+    }
+    func nextGmailDiscoveryPollDelay(discoverySucceeded: Bool) -> TimeInterval {
+        let remaining = remainingDiscoveryInterval(
+            for: .gmail,
+            interval: MailboxPagingPolicy.gmailDiscoveryMinimumInterval
+        )
+        return discoverySucceeded
+            ? remaining
+            : max(remaining, MailboxPagingPolicy.pollInterval)
+    }
+
+
+
     // MARK: - Sync entry points
 
     @discardableResult
@@ -132,7 +172,7 @@ final class MailboxIncrementalSyncCoordinator {
                 group.addTask { @MainActor in
                     await self.sync(
                         provider: provider,
-                        minimumInterval: MailboxPagingPolicy.updatesMinimumInterval,
+                        minimumInterval: MailboxPagingPolicy.discoveryMinimumInterval(for: provider),
                         backgroundOnly: backgroundOnly
                     )
                 }
@@ -147,21 +187,31 @@ final class MailboxIncrementalSyncCoordinator {
     func sync(
         provider: MailProvider,
         minimumInterval: TimeInterval = 0,
-        backgroundOnly: Bool = false
+        backgroundOnly: Bool = false,
+        forceDiscovery: Bool = false
     ) async -> Bool {
         let discovered = await discover(
-            provider: provider, minimumInterval: minimumInterval, backgroundOnly: backgroundOnly
+            provider: provider,
+            minimumInterval: minimumInterval,
+            backgroundOnly: backgroundOnly,
+            forceDiscovery: forceDiscovery
         )
         // Already cached mail remains eligible even if discovery is offline.
-        let hydrated = await prefetchBodies(provider: provider, backgroundOnly: backgroundOnly)
+        let hydrated = await prefetchBodies(
+            provider: provider,
+            backgroundOnly: backgroundOnly,
+            readPriority: forceDiscovery && !backgroundOnly ? .foreground : .background
+        )
         return discovered && hydrated
     }
+
 
     @discardableResult
     func discover(
         provider: MailProvider,
         minimumInterval: TimeInterval = 0,
-        backgroundOnly: Bool = false
+        backgroundOnly: Bool = false,
+        forceDiscovery: Bool = false
     ) async -> Bool {
         if !backgroundOnly, minimumInterval <= 0, let namespace = namespace(for: provider) {
             // An explicit foreground refresh may retry a corrected credential
@@ -169,12 +219,27 @@ final class MailboxIncrementalSyncCoordinator {
             readinessFailures.removeValue(forKey: "\(provider.rawValue):\(namespace)")
             resetAnalysisRetries(provider, namespace)
         }
-        return await coalesce(provider: provider, lane: .discovery, backgroundOnly: backgroundOnly) {
-            await self.discoverNow(
-                provider: provider, minimumInterval: minimumInterval, backgroundOnly: backgroundOnly
-            )
+        let foregroundForce = forceDiscovery && !backgroundOnly
+        let effectiveMinimumInterval = provider == .gmail && !foregroundForce
+            ? max(minimumInterval, MailboxPagingPolicy.gmailDiscoveryMinimumInterval)
+            : minimumInterval
+        let readPriority: GmailIMAPReadPriority = foregroundForce ? .foreground : .background
+        return await GmailIMAPReadPriority.$current.withValue(readPriority) {
+            await coalesce(
+                provider: provider,
+                lane: .discovery,
+                backgroundOnly: backgroundOnly,
+                forceDiscovery: foregroundForce
+            ) {
+                await self.discoverNow(
+                    provider: provider,
+                    minimumInterval: effectiveMinimumInterval,
+                    backgroundOnly: backgroundOnly
+                )
+            }
         }
     }
+
 
     private func discoverNow(
         provider: MailProvider,
@@ -183,14 +248,18 @@ final class MailboxIncrementalSyncCoordinator {
     ) async -> Bool {
         guard let namespace = namespace(for: provider) else { return false }
         let attemptKey = "\(provider.rawValue):\(namespace)"
-        guard minimumInterval <= 0
-            || lastAttempt[attemptKey] == nil
-            || now().timeIntervalSince(lastAttempt[attemptKey]!) >= minimumInterval
-        else { return true }
+        let persistedAttemptKey = provider == .gmail
+            ? Self.gmailLastDiscoveryAttemptPrefix + namespace
+            : nil
+        let persistedAttempt = persistedAttemptKey.flatMap { defaults.object(forKey: $0) as? Date }
+        let previousAttempt = [lastAttempt[attemptKey], persistedAttempt].compactMap { $0 }.max()
+        let attemptTime = now()
+        if let previousAttempt,
+           minimumInterval > 0,
+           attemptTime.timeIntervalSince(previousAttempt) < minimumInterval {
+            return true
+        }
         let generation = syncGeneration[provider, default: 0]
-
-        lastAttempt[attemptKey] = now()
-
         guard await ready(provider, namespace: namespace, backgroundOnly: backgroundOnly),
               isCurrent(provider: provider, namespace: namespace, generation: generation)
         else { return false }
@@ -226,6 +295,11 @@ final class MailboxIncrementalSyncCoordinator {
                     defaults: defaults
                 )
             }
+            let attemptTime = now()
+            lastAttempt[attemptKey] = attemptTime
+            if let persistedAttemptKey {
+                defaults.set(attemptTime, forKey: persistedAttemptKey)
+            }
             if cursorStore.cursor(for: provider, namespace: namespace) == nil {
                 try await runBaseline(
                     provider: provider,
@@ -251,9 +325,15 @@ final class MailboxIncrementalSyncCoordinator {
     /// A separate per-account hydration turn: metadata discovery never waits for
     /// a suspended body download, while duplicate body batches remain coalesced.
     @discardableResult
-    func prefetchBodies(provider: MailProvider, backgroundOnly: Bool = false) async -> Bool {
-        await coalesce(provider: provider, lane: .bodies, backgroundOnly: backgroundOnly) {
-            await self.prefetchBodiesNow(provider: provider, backgroundOnly: backgroundOnly)
+    func prefetchBodies(
+        provider: MailProvider,
+        backgroundOnly: Bool = false,
+        readPriority: GmailIMAPReadPriority = .background
+    ) async -> Bool {
+        await GmailIMAPReadPriority.$current.withValue(readPriority) {
+            await coalesce(provider: provider, lane: .bodies, backgroundOnly: backgroundOnly) {
+                await self.prefetchBodiesNow(provider: provider, backgroundOnly: backgroundOnly)
+            }
         }
     }
 
@@ -283,13 +363,33 @@ final class MailboxIncrementalSyncCoordinator {
         provider: MailProvider,
         lane: Lane,
         backgroundOnly: Bool,
+        forceDiscovery: Bool = false,
         operation: @escaping @MainActor () async -> Bool
     ) async -> Bool {
         guard !Task.isCancelled, let namespace = namespace(for: provider) else { return false }
         let key = LaneKey(provider: provider, lane: lane)
+        let attemptKey = "\(provider.rawValue):\(namespace)"
+        let persistedAttemptKey = provider == .gmail
+            ? Self.gmailLastDiscoveryAttemptPrefix + namespace
+            : nil
+        let previousAttempt = forceDiscovery && provider == .gmail
+            ? [lastAttempt[attemptKey], persistedAttemptKey.flatMap {
+                defaults.object(forKey: $0) as? Date
+            }].compactMap { $0 }.max()
+            : nil
         while let existing = turns[key] {
             if existing.namespace == namespace && existing.backgroundOnly == backgroundOnly {
-                return await awaitTurn(existing.task)
+                let result = await awaitTurn(existing.task)
+                if forceDiscovery,
+                   provider == .gmail,
+                   !existing.forceDiscovery,
+                   previousAttempt == [lastAttempt[attemptKey], persistedAttemptKey.flatMap {
+                       defaults.object(forKey: $0) as? Date
+                   }].compactMap({ $0 }).max() {
+                    if turns[key]?.id == existing.id { turns.removeValue(forKey: key) }
+                    continue
+                }
+                return result
             }
             // A background caller cannot borrow a foreground permission context.
             existing.task.cancel()
@@ -299,7 +399,13 @@ final class MailboxIncrementalSyncCoordinator {
         guard !Task.isCancelled, self.namespace(for: provider) == namespace else { return false }
         let id = UUID()
         let task = Task { @MainActor in await operation() }
-        turns[key] = Turn(id: id, namespace: namespace, backgroundOnly: backgroundOnly, task: task)
+        turns[key] = Turn(
+            id: id,
+            namespace: namespace,
+            backgroundOnly: backgroundOnly,
+            forceDiscovery: forceDiscovery,
+            task: task
+        )
         let result = await awaitTurn(task)
         if turns[key]?.id == id { turns.removeValue(forKey: key) }
         return result
@@ -313,9 +419,8 @@ final class MailboxIncrementalSyncCoordinator {
         }
     }
 
-    /// Authentication is shared by both account lanes. Only Outlook's existing
-    /// authentication-rejection error receives exponential backoff. Transient
-    /// failures coalesce for one short interval, then retry at the next poll.
+    /// Authentication is shared by both account lanes. Gmail readiness failures wait
+    /// through its 10-minute discovery interval; Outlook rejection uses exponential backoff.
     private func ready(_ provider: MailProvider, namespace: String, backgroundOnly: Bool) async -> Bool {
         await coalesce(provider: provider, lane: .readiness, backgroundOnly: backgroundOnly) {
             let key = "\(provider.rawValue):\(namespace)"
@@ -348,7 +453,7 @@ final class MailboxIncrementalSyncCoordinator {
                 let count = rejectedCredential ? min(7, (self.readinessFailures[key]?.count ?? 0) + 1) : 0
                 let delay = rejectedCredential
                     ? min(3600, 60 * Double(1 << (count - 1)))
-                    : MailboxPagingPolicy.updatesMinimumInterval
+                    : MailboxPagingPolicy.discoveryMinimumInterval(for: provider)
                 self.readinessFailures[key] = ReadinessFailure(
                     count: count, retryAt: self.now().addingTimeInterval(delay),
                     sessionGeneration: await self.sessionGeneration(provider)
@@ -356,6 +461,11 @@ final class MailboxIncrementalSyncCoordinator {
             }
             return ready
         }
+    }
+
+    private func releaseBodyAttempt(_ email: EmailMessage, at cutoff: Date, in context: ModelContext) {
+        guard email.modelContext != nil else { return }
+        try? localStore.recordBodyFetchAttempt(for: email, at: cutoff, in: context)
     }
 
     private func prefetchBodyBatch(
@@ -370,10 +480,12 @@ final class MailboxIncrementalSyncCoordinator {
            now().timeIntervalSince(last) < MailboxPagingPolicy.updatesMinimumInterval { return }
         lastBodyAttempt[attemptKey] = now()
         let providerRaw = provider.rawValue
+        let retryCutoff = now().addingTimeInterval(-MailboxPagingPolicy.bodyPrefetchRetryCooldown)
         var descriptor = FetchDescriptor<EmailMessage>(
             predicate: #Predicate {
                 $0.providerRawValue == providerRaw && $0.sourceAccountNamespace == namespace
                     && $0.isInInbox && $0.bodyContentVersion != 1
+                    && $0.lastBodyFetchAttemptAt <= retryCutoff
             },
             // Unattempted rows first, then least recently attempted failures.
             // The durable order progresses even when an entire batch is unreadable.
@@ -383,11 +495,19 @@ final class MailboxIncrementalSyncCoordinator {
                 SortDescriptor(\.rawMessageID)
             ]
         )
-        let candidates = Array(
-            try context.fetch(descriptor).lazy.filter {
+        // Rows with a current analysis are skipped without an attempt stamp, so
+        // they keep sorting first. Page past them instead of one bounded window.
+        let pageSize = MailboxPagingPolicy.bodyPrefetchScanPageSize
+        descriptor.fetchLimit = pageSize
+        var candidates = [EmailMessage]()
+        while candidates.count < MailboxPagingPolicy.bodyPrefetchBatchSize {
+            let page = try context.fetch(descriptor)
+            candidates += page.lazy.filter {
                 !(EmailAnalysisContract.isCurrentAnalysis($0) && $0.analysisFailureReasonRaw == nil)
-            }.prefix(MailboxPagingPolicy.bodyPrefetchBatchSize)
-        )
+            }.prefix(MailboxPagingPolicy.bodyPrefetchBatchSize - candidates.count)
+            guard page.count == pageSize else { break }
+            descriptor.fetchOffset = (descriptor.fetchOffset ?? 0) + pageSize
+        }
         let mailbox = resolveProvider(provider)
         let session = await sessionGeneration(provider)
         for email in candidates {
@@ -422,8 +542,14 @@ final class MailboxIncrementalSyncCoordinator {
             } catch IMAPTextBodyError.noReadableText {
                 continue
             } catch GmailIMAPError.credentialRejected {
+                releaseBodyAttempt(email, at: retryCutoff, in: context)
                 IMAPCredentialStore.markCredentialRejected(for: namespace)
                 throw GmailIMAPError.credentialRejected
+            } catch {
+                // Only unreadable bodies wait out the cooldown. A transient or
+                // cancelled fetch stays eligible, ordered behind unattempted rows.
+                releaseBodyAttempt(email, at: retryCutoff, in: context)
+                throw error
             }
         }
     }

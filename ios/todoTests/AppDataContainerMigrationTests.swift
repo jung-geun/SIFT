@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import Testing
+import UIKit
 @testable import todo
 
 @MainActor
@@ -291,6 +292,116 @@ struct AppDataContainerMigrationTests {
             }
             #expect(!FileManager.default.fileExists(atPath: urls.primary.path))
         }
+    }
+
+    @Test("Locked meeting storage reopens, retries failures, and preserves saved records")
+    func meetingStoreRetriesAfterProtectedDataUnlock() throws {
+        try withStores { urls in
+            let primaryURL = urls.directory.appendingPathComponent("primary.store")
+            let primaryConfiguration = ModelConfiguration(
+                schema: AppDataContainer.appSchema,
+                url: primaryURL,
+                cloudKitDatabase: .none
+            )
+            let primary = try ModelContainer(
+                for: AppDataContainer.appSchema,
+                configurations: [primaryConfiguration]
+            )
+            let meetingDirectory = urls.directory.appendingPathComponent("Meetings", isDirectory: true)
+            let storeURL = meetingDirectory.appendingPathComponent("meeting_local.store")
+            var protectedDataAvailable = false
+            var failMeetingOpen = false
+            var openAttempts = 0
+            enum OpenFailure: Error { case transient }
+
+            do {
+                let appData = AppDataContainer(
+                    primaryContainer: primary,
+                    meetingDirectory: meetingDirectory,
+                    protectedDataAvailability: { protectedDataAvailable },
+                    persistentMeetingContainerFactory: { url, available in
+                        openAttempts += 1
+                        if failMeetingOpen { throw OpenFailure.transient }
+                        return try AppDataContainer.makePersistentMeetingContainer(
+                            at: url,
+                            protectedDataAvailable: available
+                        )
+                    },
+                    registerAsShared: false,
+                    observeProtectedDataChanges: false
+                )
+                #expect(appData.isPrimaryStoreAvailable)
+                #expect(!appData.hasPersistentMeetingStore)
+                #expect(!appData.isMeetingStoreAvailable)
+                #expect(appData.meetingStoreGeneration == 0)
+                #expect(appData.vocabularyDependencies.map { _ in true } == nil)
+                #expect(openAttempts == 0)
+                #expect(!FileManager.default.fileExists(atPath: storeURL.path))
+
+                protectedDataAvailable = true
+                failMeetingOpen = true
+                appData.handleProtectedDataAvailable()
+                #expect(openAttempts == 1)
+                #expect(!appData.hasPersistentMeetingStore)
+                #expect(appData.meetingStoreGeneration == 0)
+                #expect(appData.vocabularyDependencies.map { _ in true } == nil)
+
+                failMeetingOpen = false
+                appData.retryMeetingStore()
+                #expect(openAttempts == 2)
+                #expect(appData.isPrimaryStoreAvailable)
+                #expect(appData.hasPersistentMeetingStore)
+                #expect(appData.isMeetingStoreAvailable)
+                #expect(appData.meetingStoreGeneration == 1)
+                let hasVocabularyDependencies = appData.vocabularyDependencies.map { _ in true } == true
+                #expect(hasVocabularyDependencies)
+
+                appData.meetingContainer.mainContext.insert(MeetingRecord(meetingID: "persistent-meeting"))
+                try appData.meetingContainer.mainContext.save()
+            }
+
+            let reopened = AppDataContainer(
+                primaryContainer: primary,
+                meetingDirectory: meetingDirectory,
+                protectedDataAvailability: { true },
+                registerAsShared: false,
+                observeProtectedDataChanges: false
+            )
+            #expect(reopened.hasPersistentMeetingStore)
+            #expect(reopened.meetingStoreGeneration == 1)
+            #expect(try reopened.meetingContainer.mainContext.fetchCount(FetchDescriptor<MeetingRecord>()) == 1)
+        }
+    }
+
+    @Test("Activation reopens a meeting store that launch misread as locked, without rebuilding primary")
+    func activationReopensMeetingStoreAfterEarlyLaunchProbe() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // An in-memory primary would be rebuilt by the protected-data path; activation must not do that.
+        let primary = try ModelContainer(
+            for: AppDataContainer.appSchema,
+            configurations: [ModelConfiguration(schema: AppDataContainer.appSchema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        var protectedDataAvailable = false
+        let appData = AppDataContainer(
+            primaryContainer: primary,
+            meetingDirectory: directory.appendingPathComponent("Meetings", isDirectory: true),
+            protectedDataAvailability: { protectedDataAvailable },
+            registerAsShared: false,
+            observeProtectedDataChanges: true
+        )
+        #expect(!appData.isMeetingStoreAvailable)
+
+        protectedDataAvailable = true
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        for _ in 0..<50 where !appData.isMeetingStoreAvailable {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(appData.isMeetingStoreAvailable)
+        #expect(appData.meetingStoreGeneration == 1)
+        #expect(appData.rebuildID == 0)
+        #expect(appData.container === primary)
     }
 
     @Test("QA import uses app schema in memory without creating its disk URL")

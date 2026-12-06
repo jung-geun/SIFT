@@ -2,15 +2,21 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import Speech
+import SwiftData
 
 /// Re-runs on-device transcription from the saved FLAC timeline for meetings
 /// whose live Speech finalization failed or timed out. Raw audio and the
 /// provisional transcript are never touched until a full result exists.
 struct MeetingTranscriptRetryService {
     private let transcriptionSessionFactory: any MeetingTranscriptionSessionFactory
+    private let rootURL: URL
 
-    init(transcriptionSessionFactory: any MeetingTranscriptionSessionFactory = DefaultMeetingTranscriptionSessionFactory()) {
+    init(
+        transcriptionSessionFactory: any MeetingTranscriptionSessionFactory = DefaultMeetingTranscriptionSessionFactory(),
+        rootURL: URL = AppDataContainer.meetingDirectory()
+    ) {
         self.transcriptionSessionFactory = transcriptionSessionFactory
+        self.rootURL = rootURL
     }
 
     /// Re-runs on-device transcription from the saved FLAC timeline. Raw audio
@@ -37,7 +43,7 @@ struct MeetingTranscriptRetryService {
         progress(.init(.recognizing, completedMilliseconds: 0))
         let feeding = Task(priority: .userInitiated) {
             defer { continuation.finish() }
-            let cursor = try MeetingLogicalAudioCursor(manifest: manifest)
+            let cursor = try MeetingLogicalAudioCursor(manifest: manifest, rootURL: rootURL)
             while let buffer = try cursor.nextPCMBuffer(maxFrames: 16_384, outputFormat: canonicalFormat) {
                 try Task.checkCancellation()
                 for analyzerBuffer in try converter.convert(buffer) {
@@ -77,6 +83,71 @@ struct MeetingTranscriptRetryService {
             throw RetryError.operation("retranscribe", error)
         }
     }
+    @MainActor
+    func retranscribeAndCommit(
+        record: MeetingRecord,
+        context: ModelContext,
+        expectedSource: MeetingRecord.PersistenceSnapshot,
+        reporter: MeetingProcessingReporter? = nil,
+        save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }
+    ) async throws -> Bool {
+        guard record.persistenceSnapshot() == expectedSource,
+              record.status == .transcriptFinalizationFailed,
+              record.asrSource == .savedAudio,
+              let manifest = record.audioManifest,
+              let source = record.result,
+              source.transcriptRevision >= 0,
+              Int64(source.transcriptRevision) < MeetingCanonicalID.maximumSafeInteger else { return false }
+        let meetingID = record.meetingID
+        let revision = source.transcriptRevision + 1
+        let cloudProtection = MeetingCloudSyncProtection.begin(record: record)
+        defer { MeetingCloudSyncProtection.end(cloudProtection) }
+        reporter?.startTranscribing(totalMilliseconds: manifest.totalSamples / 16)
+        let (updates, continuation) = AsyncStream<MeetingTranscriptionProgress.Update>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        let observing = Task {
+            for await update in updates { reporter?.updateTranscription(update) }
+        }
+        let entries: [LiveTranscriptEntry]
+        do {
+            entries = try await retranscribe(
+                manifest: manifest, languageTag: record.languageTag,
+                progress: { continuation.yield($0) }
+            )
+            continuation.finish()
+            await observing.value
+        } catch {
+            continuation.finish()
+            await observing.value
+            throw error
+        }
+        try Task.checkCancellation()
+        guard record.persistenceSnapshot() == expectedSource,
+              let current = try context.fetch(
+                FetchDescriptor<MeetingRecord>(predicate: #Predicate { $0.meetingID == meetingID })
+              ).first,
+              current.persistentModelID == record.persistentModelID else { return false }
+        let segments = entries.map { entry in
+            let endMs = max(entry.startMs + 1, entry.endMs)
+            return MeetingSegment(
+                id: MeetingCanonicalID.replacementSegment(
+                    meetingID: meetingID, transcriptRevision: revision,
+                    startMs: entry.startMs, endMs: endMs, text: entry.text
+                ),
+                startMs: entry.startMs, endMs: endMs, text: entry.text,
+                isFinal: entry.isFinal, confidence: entry.confidence, timedRuns: entry.timedRuns
+            )
+        }.sorted { ($0.startMs, $0.endMs, $0.id) < ($1.startMs, $1.endMs, $1.id) }
+        let result = try MeetingResult(transcriptRevision: revision, segments: segments).validated()
+        reporter?.set(.idle)
+        try MeetingRecordCommitter.persist(record: record, save: { try save(context) }) {
+            try record.replaceTranscriptionBase(result, status: .ready, source: .apple)
+            try record.update(diarization: nil)
+        }
+        return true
+    }
+
 
     private static func entry(for result: MeetingTranscriptionResult) -> LiveTranscriptEntry {
         let start = result.range.start

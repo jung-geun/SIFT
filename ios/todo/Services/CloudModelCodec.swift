@@ -182,17 +182,22 @@ enum CloudModelCodec {
         let make: () -> Model
         let identity: (Model) throws -> String
         let validIdentity: (String) -> Bool
+        /// Narrows a canonical identity to candidate rows in the store. Callers
+        /// still compare `identity` exactly; this only avoids full-table scans.
+        let lookup: (String) -> Predicate<Model>?
         let fields: [Field<Model>]
         let fieldNames: Set<String>
         let requiredFieldNames: Set<String>
         let isSchemaSupported: Bool
 
         init(name: String, make: @escaping () -> Model, identity: @escaping (Model) throws -> String,
-             validIdentity: @escaping (String) -> Bool, fields: [Field<Model>]) {
+             validIdentity: @escaping (String) -> Bool, lookup: @escaping (String) -> Predicate<Model>?,
+             fields: [Field<Model>]) {
             self.name = name
             self.make = make
             self.identity = identity
             self.validIdentity = validIdentity
+            self.lookup = lookup
             self.fields = fields
             let names = Set(fields.map(\.name))
             self.fieldNames = names
@@ -271,7 +276,7 @@ enum CloudModelCodec {
         }
 
         func erased() -> AnyEntity {
-            AnyEntity(name: name, validIdentity: validIdentity, validateSchema: validateSchema,
+            AnyEntity(name: name, fieldNames: fieldNames, validIdentity: validIdentity, validateSchema: validateSchema,
                 capture: { context, excludedTodoIDs, encoder, cache in
                     var result = Snapshot()
                     var inventory = [PersistentIdentifier: CaptureCache.Item]()
@@ -321,22 +326,28 @@ enum CloudModelCodec {
                     if let todo = decoded as? Todo, todo.isHealthRelated {
                         throw CodecError.healthDataExcluded
                     }
-                    let healthIDs = Set(try app.fetch(FetchDescriptor<Todo>()).filter(\.isHealthRelated).map(\.id))
-                    if let audit = decoded as? TaskAuditEvent, healthIDs.contains(audit.todoID) {
+                    // `isHealthRelated` is computed, so look up only the parent tasks
+                    // this record touches instead of scanning every task per apply.
+                    func isHealthTodo(_ id: UUID) throws -> Bool {
+                        try app.fetch(FetchDescriptor<Todo>(predicate: #Predicate { $0.id == id }))
+                            .contains(where: \.isHealthRelated)
+                    }
+                    if let audit = decoded as? TaskAuditEvent, try isHealthTodo(audit.todoID) {
                         throw CodecError.healthDataExcluded
                     }
-                    if let behavior = decoded as? TaskBehaviorEvent, healthIDs.contains(behavior.todoID) {
+                    if let behavior = decoded as? TaskBehaviorEvent, try isHealthTodo(behavior.todoID) {
                         throw CodecError.healthDataExcluded
                     }
-                    let matches = try context.fetch(FetchDescriptor<Model>()).filter { try self.identity($0) == identity }
+                    let candidates = try context.fetch(FetchDescriptor<Model>(predicate: self.lookup(identity)))
+                    let matches = try candidates.filter { try self.identity($0) == identity }
                     // A remote record must never overwrite or delete a local health row,
                     // even if an older client leaked the same UUID to the cloud.
                     for match in matches {
                         if let todo = match as? Todo, todo.isHealthRelated { throw CodecError.healthDataExcluded }
-                        if let audit = match as? TaskAuditEvent, healthIDs.contains(audit.todoID) {
+                        if let audit = match as? TaskAuditEvent, try isHealthTodo(audit.todoID) {
                             throw CodecError.healthDataExcluded
                         }
-                        if let behavior = match as? TaskBehaviorEvent, healthIDs.contains(behavior.todoID) {
+                        if let behavior = match as? TaskBehaviorEvent, try isHealthTodo(behavior.todoID) {
                             throw CodecError.healthDataExcluded
                         }
                     }
@@ -382,6 +393,7 @@ enum CloudModelCodec {
 
     private struct AnyEntity {
         let name: String
+        let fieldNames: Set<String>
         let validIdentity: (String) -> Bool
         let validateSchema: () throws -> Void
         let capture: (ModelContext, Set<UUID>, JSONEncoder, CaptureCache?) throws -> Snapshot
@@ -434,6 +446,15 @@ enum CloudModelCodec {
 
     private static func validStringIdentity(_ value: String, count: Int) -> Bool {
         (try? decodedStringIdentity(value, count: count)) != nil
+    }
+
+    private static func uuidLookup<Model>(_ predicate: @escaping (UUID) -> Predicate<Model>) -> (String) -> Predicate<Model>? {
+        { identity in UUID(uuidString: identity).map(predicate) }
+    }
+
+    private static func stringLookup<Model>(count: Int,
+                                            _ predicate: @escaping ([String]) -> Predicate<Model>) -> (String) -> Predicate<Model>? {
+        { identity in (try? decodedStringIdentity(identity, count: count)).map(predicate) }
     }
 
     /// A tombstone must fence recovery even when its row has never existed on
@@ -535,6 +556,17 @@ enum CloudModelCodec {
     }
 
 
+
+    /// `ModelContext.author` for a save whose only changes are device-local fields
+    /// the envelope never carries (`preservesLocalValueOnRestore` or
+    /// `omitFromEnvelope`). No portable payload can have changed, so full iCloud
+    /// sync neither fences nor schedules such a save.
+    nonisolated static let deviceLocalSaveAuthor = "SIFTDeviceLocalMetadata"
+
+    /// Read on the saving thread, where `ModelContext.didSave` is posted.
+    nonisolated static func isDeviceLocalSave(_ notification: Notification) -> Bool {
+        (notification.object as? ModelContext)?.author == deviceLocalSaveAuthor
+    }
 
     static let entityNames = Set((mainEntities + emailEntities + meetingEntities).map(\.name))
 
@@ -708,6 +740,88 @@ enum CloudModelCodec {
         }
     }
 
+    // MARK: Field-level automatic merge
+
+    private enum MergeRule {
+        /// Device-derived values: the newest candidate by logical revision order wins.
+        case newest
+        /// Timestamps never decide which edit wins; they only combine symmetrically.
+        case earliestDate, latestDate
+    }
+
+    /// The boundary between automatic merge and explicit review. Revisions carry
+    /// no ancestry, so a differing user field cannot be attributed to one side:
+    /// every field absent from this table must already be equal in all versions,
+    /// otherwise the identity stays an explicit review. Only these device-derived
+    /// values and timestamps may differ. Entities without a policy (meeting and
+    /// email records with file or analysis dependencies) are never merged here.
+    private static let mergePolicies: [String: [String: MergeRule]] = [
+        "Todo": [
+            "computedPriorityScore": .newest, "priorityReason": .newest, "aiRecommendedTime": .newest,
+            "aiNeedsNotification": .newest, "aiPersonaFit": .newest, "aiDetail": .newest, "aiEngine": .newest,
+            "aiRequestedProvider": .newest, "aiFallbackReason": .newest,
+            // Both versions completed the item: keep the first completion. A nil
+            // date on either side (not completed) is compared as a user value.
+            "completedAt": .earliestDate,
+            "createdAt": .earliestDate, "updatedAt": .latestDate
+        ],
+        "Persona": ["updatedAt": .latestDate],
+        "Memo": ["createdAt": .earliestDate, "updatedAt": .latestDate]
+    ]
+
+    static func supportsFieldMerge(key: String) -> Bool {
+        entityName(for: key).map { mergePolicies[$0] != nil } ?? false
+    }
+
+    /// Combines live versions of one identity whose user fields all agree.
+    /// `candidates` must be ordered oldest to newest by a device-independent
+    /// revision order so every installation merging the same set produces
+    /// identical canonical bytes. Returns nil when any user field differs, a
+    /// policy names an unknown property, or a payload cannot be read.
+    static func mergedPayload(key: String, candidates: [Data]) -> Data? {
+        guard let name = entityName(for: key), let policy = mergePolicies[name], !candidates.isEmpty,
+              let entity = mainEntities.first(where: { $0.name == name }) else { return nil }
+        do {
+            try entity.validateSchema()
+            guard Set(policy.keys).isSubset(of: entity.fieldNames) else { return nil }
+            let decoder = decoder()
+            let encoder = encoder()
+            let versions = try candidates.map { payload -> [String: Data] in
+                let envelope = try decoder.decode(Envelope.self, from: payload)
+                guard key == envelope.entity + "/" + envelope.identity, entity.validIdentity(envelope.identity) else {
+                    throw CodecError.identityMismatch(key)
+                }
+                return try decoder.decode(Envelope.self, from: entity.canonicalize(envelope, encoder, decoder)).fields
+            }
+            var merged = [String: Data]()
+            for field in entity.fieldNames.sorted() {
+                let values = versions.map { $0[field] }
+                if values.allSatisfy({ $0 == values[0] }) {
+                    merged[field] = values[0]
+                    continue
+                }
+                switch policy[field] {
+                case .newest?:
+                    merged[field] = values[values.count - 1]
+                case let rule? where rule == .earliestDate || rule == .latestDate:
+                    let dates = values.compactMap { $0.flatMap { try? decoder.decode(Date.self, from: $0) } }
+                    guard dates.count == values.count else { return nil }
+                    let index = rule == .earliestDate
+                        ? dates.indices.min { dates[$0] < dates[$1] }!
+                        : dates.indices.max { dates[$0] < dates[$1] }!
+                    merged[field] = values[index]
+                default:
+                    return nil // A user field differs: explicit review.
+                }
+            }
+            let envelope = Envelope(version: 1, entity: name, identity: String(key.dropFirst(name.count + 1)),
+                fields: merged)
+            return try entity.canonicalize(envelope, encoder, decoder)
+        } catch {
+            return nil
+        }
+    }
+
     /// Every field remains present for comparison; no heuristic title/notes-only
     /// equality is allowed to erase a different domain value.
     static func reviewVersion(key: String, payload: Data?, origin: CloudSyncConflictVersion.Origin,
@@ -854,7 +968,7 @@ enum CloudModelCodec {
     // MARK: Complete typed property tables (schema additions fail closed)
 
     private static let todos = Entity<Todo>(name: "Todo", make: { Todo() }, identity: { uuid($0.id) },
-        validIdentity: validUUID, fields: [
+        validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<Todo> { $0.id == id } }, fields: [
             .init("id", \.id), .init("title", \.title), .init("notes", \.notes),
             .init("createdAt", \.createdAt), .init("updatedAt", \.updatedAt),
             .init("dueDate", \.dueDate), .init("startDate", \.startDate),
@@ -877,17 +991,17 @@ enum CloudModelCodec {
             .init("isFixedSchedule", \.isFixedSchedule)
         ])
     private static let personas = Entity<Persona>(name: "Persona", make: { Persona() }, identity: { uuid($0.id) },
-        validIdentity: validUUID, fields: [
+        validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<Persona> { $0.id == id } }, fields: [
             .init("id", \.id), .init("descriptionText", \.descriptionText),
             .init("personaTypeRaw", \.personaTypeRaw), .init("updatedAt", \.updatedAt)
         ])
     private static let memos = Entity<Memo>(name: "Memo", make: { Memo() }, identity: { uuid($0.id) },
-        validIdentity: validUUID, fields: [
+        validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<Memo> { $0.id == id } }, fields: [
             .init("id", \.id), .init("text", \.text),
             .init("createdAt", \.createdAt), .init("updatedAt", \.updatedAt)
         ])
     private static let audits = Entity<TaskAuditEvent>(name: "TaskAuditEvent", make: { TaskAuditEvent(from: Todo()) },
-        identity: { uuid($0.id) }, validIdentity: validUUID, fields: [
+        identity: { uuid($0.id) }, validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<TaskAuditEvent> { $0.id == id } }, fields: [
             .init("id", \.id), .init("todoID", \.todoID), .init("createdAt", \.createdAt),
             .init("completedAt", \.completedAt), .init("deletedAt", \.deletedAt),
             .init("sourceType", \.sourceType), .init("triageType", \.triageType),
@@ -896,7 +1010,7 @@ enum CloudModelCodec {
         ])
     private static let behaviors = Entity<TaskBehaviorEvent>(name: "TaskBehaviorEvent",
         make: { TaskBehaviorEvent(todo: Todo(), type: .created, actor: .system, occurredAt: .distantPast) },
-        identity: { uuid($0.id) }, validIdentity: validUUID, fields: [
+        identity: { uuid($0.id) }, validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<TaskBehaviorEvent> { $0.id == id } }, fields: [
             .init("id", \.id), .init("todoID", \.todoID), .init("occurredAt", \.occurredAt),
             .init("eventTypeRaw", \.eventTypeRaw), .init("actorRaw", \.actorRaw),
             .init("sourceType", \.sourceType), .init("triageType", \.triageType),
@@ -908,7 +1022,7 @@ enum CloudModelCodec {
         ])
     private static let analyses = Entity<MemoryAnalysis>(name: "MemoryAnalysis",
         make: { MemoryAnalysis(summary: "", insights: [], fastTags: [], overdueRate: 0) },
-        identity: { uuid($0.id) }, validIdentity: validUUID, fields: [
+        identity: { uuid($0.id) }, validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<MemoryAnalysis> { $0.id == id } }, fields: [
             .init("id", \.id), .init("summary", \.summary), .init("insights", \.insights), .init("fastTags", \.fastTags),
             .init("overdueRate", \.overdueRate), .init("productiveHour", \.productiveHour),
             .init("recordTitle", \.recordTitle), .init("accessScopeSummary", \.accessScopeSummary),
@@ -922,7 +1036,10 @@ enum CloudModelCodec {
         identity: { model in
             guard !model.fingerprintData.isEmpty else { throw CodecError.invalidKey("MailAnalysisLedgerRecord") }
             return try stringIdentity([model.fingerprintData.base64EncodedString(), model.syncIdentity])
-        }, validIdentity: { validStringIdentity($0, count: 2) }, fields: [
+        }, validIdentity: { validStringIdentity($0, count: 2) }, lookup: stringLookup(count: 2) { values in
+            let fingerprint = Data(base64Encoded: values[0]) ?? Data(), syncIdentity = values[1]
+            return #Predicate<MailAnalysisLedgerRecord> { $0.fingerprintData == fingerprint && $0.syncIdentity == syncIdentity }
+        }, fields: [
             .init("syncIdentity", \.syncIdentity), .init("fingerprintData", \.fingerprintData), .init("revision", \.revision),
             .init("stateRawValue", \.stateRawValue), .init("leaseExpiresAt", \.leaseExpiresAt), .init("analyzedAt", \.analyzedAt)
         ])
@@ -930,7 +1047,10 @@ enum CloudModelCodec {
         identity: { model in
             guard !model.id.isEmpty else { throw CodecError.invalidKey("EmailMessage") }
             return try stringIdentity([model.providerRawValue, model.sourceAccountNamespace, model.id])
-        }, validIdentity: { validStringIdentity($0, count: 3) }, fields: [
+        }, validIdentity: { validStringIdentity($0, count: 3) }, lookup: stringLookup(count: 3) { values in
+            let provider = values[0], namespace = values[1], id = values[2]
+            return #Predicate<EmailMessage> { $0.providerRawValue == provider && $0.sourceAccountNamespace == namespace && $0.id == id }
+        }, fields: [
             .init("id", \.id), .init("threadID", \.threadID), .init("subject", \.subject), .init("from", \.from),
             .init("snippet", \.snippet), .init("body", \.body),
             // Rendering cache, re-fetchable from the provider. The key stays on the wire for
@@ -955,7 +1075,10 @@ enum CloudModelCodec {
             .init("analysisTodoCandidateFingerprint", \.analysisTodoCandidateFingerprint)
         ])
     private static let meetings = Entity<MeetingRecord>(name: "MeetingRecord", make: { MeetingRecord() },
-        identity: { try stringIdentity([$0.meetingID]) }, validIdentity: { validStringIdentity($0, count: 1) }, fields: [
+        identity: { try stringIdentity([$0.meetingID]) }, validIdentity: { validStringIdentity($0, count: 1) }, lookup: stringLookup(count: 1) { values in
+            let meetingID = values[0]
+            return #Predicate<MeetingRecord> { $0.meetingID == meetingID }
+        }, fields: [
             .init("meetingID", \.meetingID), .init("parentMeetingID", \.parentMeetingID), .init("audioTrackIDs", \.audioTrackIDs),
             .init("audioTrackKindRaw", \.audioTrackKindRaw), .init("audioTrackSourceLabel", \.audioTrackSourceLabel),
             .init("audioTrackStartSample", \.audioTrackStartSample), .init("createdAt", \.createdAt), .init("updatedAt", \.updatedAt),
@@ -976,7 +1099,7 @@ enum CloudModelCodec {
             .init("disclosureVersionID", \.disclosureVersionID), .init("importedAudioFileName", \.importedAudioFileName)
         ])
     private static let glossary = Entity<MeetingGlossaryTerm>(name: "MeetingGlossaryTerm",
-        make: { MeetingGlossaryTerm(canonical: "") }, identity: { uuid($0.id) }, validIdentity: validUUID, fields: [
+        make: { MeetingGlossaryTerm(canonical: "") }, identity: { uuid($0.id) }, validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<MeetingGlossaryTerm> { $0.id == id } }, fields: [
             .init("id", \.id), .init("canonical", \.canonical), .init("variants", \.variants), .init("category", \.category),
             .init("frequency", \.frequency), .init("source", \.source), .init("reverted", \.reverted),
             .init("createdAt", \.createdAt), .init("updatedAt", \.updatedAt), .init("lastSeenAt", \.lastSeenAt),
@@ -990,13 +1113,19 @@ enum CloudModelCodec {
             .init("isCategoryUserEdited", \.isCategoryUserEdited)
         ])
     private static let metadata = Entity<VocabularyStoreMetadata>(name: "VocabularyStoreMetadata", make: { VocabularyStoreMetadata() },
-        identity: { try stringIdentity([$0.storeKey]) }, validIdentity: { validStringIdentity($0, count: 1) }, fields: [
+        identity: { try stringIdentity([$0.storeKey]) }, validIdentity: { validStringIdentity($0, count: 1) }, lookup: stringLookup(count: 1) { values in
+            let storeKey = values[0]
+            return #Predicate<VocabularyStoreMetadata> { $0.storeKey == storeKey }
+        }, fields: [
             .init("storeKey", \.storeKey), .init("schemaRepairVersion", \.schemaRepairVersion), .init("hmacVerifier", \.hmacVerifier),
             .init("lastCompletedBackfillAt", \.lastCompletedBackfillAt),
             .init("lastCompletedBackfillExtractorVersion", \.lastCompletedBackfillExtractorVersion)
         ])
     private static let sources = Entity<VocabularySourceState>(name: "VocabularySourceState", make: { VocabularySourceState() },
-        identity: { try stringIdentity([$0.sourceKey]) }, validIdentity: { validStringIdentity($0, count: 1) }, fields: [
+        identity: { try stringIdentity([$0.sourceKey]) }, validIdentity: { validStringIdentity($0, count: 1) }, lookup: stringLookup(count: 1) { values in
+            let sourceKey = values[0]
+            return #Predicate<VocabularySourceState> { $0.sourceKey == sourceKey }
+        }, fields: [
             .init("sourceKey", \.sourceKey), .init("evidenceGroupKey", \.evidenceGroupKey), .init("sourceKindRaw", \.sourceKindRaw),
             .init("contentFingerprint", \.contentFingerprint), .init("extractorVersion", \.extractorVersion), .init("generation", \.generation),
             .init("enrichmentVersion", \.enrichmentVersion), .init("enrichmentStatusRaw", \.enrichmentStatusRaw),
@@ -1004,7 +1133,7 @@ enum CloudModelCodec {
             .init("updatedAt", \.updatedAt)
         ])
     private static let observations = Entity<VocabularyObservation>(name: "VocabularyObservation", make: { VocabularyObservation() },
-        identity: { uuid($0.id) }, validIdentity: validUUID, fields: [
+        identity: { uuid($0.id) }, validIdentity: validUUID, lookup: uuidLookup { id in #Predicate<VocabularyObservation> { $0.id == id } }, fields: [
             .init("id", \.id), .init("canonicalKey", \.canonicalKey), .init("canonicalDisplay", \.canonicalDisplay),
             .init("sourceKey", \.sourceKey), .init("sourceGeneration", \.sourceGeneration), .init("evidenceGroupKey", \.evidenceGroupKey),
             .init("surfaceKey", \.surfaceKey), .init("surfaceDisplay", \.surfaceDisplay), .init("roleRaw", \.roleRaw),

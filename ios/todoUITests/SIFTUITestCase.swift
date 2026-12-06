@@ -79,6 +79,8 @@ class SIFTUITestCase: XCTestCase {
     }
 
     func launch(_ configuration: LaunchConfiguration = LaunchConfiguration()) {
+        // A physical phone keeps whatever orientation it was left in; tests that rotate do so after launch.
+        XCUIDevice.shared.orientation = .portrait
         var arguments = [
             "-ApplePersistenceIgnoreState", "YES",
             "-AppleLanguages", configuration.language.appleLanguages,
@@ -150,6 +152,11 @@ class SIFTUITestCase: XCTestCase {
         tap(app.buttons["todo.moreActionsMenu"], message: "To-Do More 메뉴를 열 수 없습니다.")
         tap(app.buttons["todo.settingsButton"], message: "More 메뉴에서 Settings를 열 수 없습니다.")
         require(app.buttons["settings.closeButton"], message: "Settings 화면이 열리지 않았습니다.")
+    }
+
+    /// A to-do row is one button, so its title can surface as the button's label rather than a static text.
+    func labeled(_ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
     }
 
     func replaceText(in element: XCUIElement, with text: String) {

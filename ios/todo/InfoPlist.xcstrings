@@ -161,6 +161,18 @@
         }
       }
     },
+    "NSFaceIDUsageDescription" : {
+      "comment" : "Privacy - Face ID Usage Description",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "메일 앱 비밀번호에 접근하기 전에 Face ID 또는 기기 암호로 본인임을 확인합니다."
+          }
+        }
+      }
+    },
     "NSHealthShareUsageDescription" : {
       "comment" : "Read-only HealthKit access; workout and medication categories and sources require separate approval.",
       "extractionState" : "manual",

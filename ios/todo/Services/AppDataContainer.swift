@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import SwiftData
 import Combine
 
@@ -12,31 +13,100 @@ final class AppDataContainer: ObservableObject {
     /// todoApp @StateObject 생성 시 설정되는 전역 접근자.
     static private(set) var shared: AppDataContainer!
 
-    /// SwiftUI 뷰 트리에 주입되는 현재 컨테이너. 변경 시 @Query 자동 갱신.
+    /// SwiftUI observes each canonical container replacement and refreshes its queries.
     @Published private(set) var container: ModelContainer
-
-    /// rebuild() 호출마다 1씩 증가 — Equatable 불가한 container 대신 onChange 트리거에 사용.
+    @Published private(set) var meetingContainer: ModelContainer
     @Published private(set) var rebuildID: Int = 0
-    var isPersistentStoreAvailable: Bool {
+    @Published private(set) var meetingStoreGeneration: Int = 0
+    @Published private(set) var hasPersistentMeetingStore = false
+    @Published private(set) var vocabularyDependencies: UserVocabularyDependencies?
+    private var protectedDataObservers: [NSObjectProtocol] = []
+    private let meetingStoreDirectory: URL
+    private let protectedDataAvailability: () -> Bool
+    private let persistentMeetingContainerFactory: (URL, Bool) throws -> ModelContainer?
+    private let registerAsShared: Bool
+    private let observeProtectedDataChanges: Bool
+
+    var isPrimaryStoreAvailable: Bool {
         Self.usesInMemoryUITestStore
             || !container.configurations.contains(where: \.isStoredInMemoryOnly)
+    }
+
+    var isMeetingStoreAvailable: Bool {
+        Self.usesInMemoryUITestStore || hasPersistentMeetingStore
+    }
+    var isEmailStoreAvailable: Bool {
+        Self.usesInMemoryUITestStore
+            || !emailContainer.configurations.contains(where: \.isStoredInMemoryOnly)
     }
 
 
     // MARK: - Init
 
-    init() {
+    @MainActor
+    init(
+        primaryContainer: ModelContainer? = nil,
+        meetingDirectory: URL? = nil,
+        protectedDataAvailability: @escaping () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        persistentMeetingContainerFactory: @escaping (URL, Bool) throws -> ModelContainer? = AppDataContainer.makePersistentMeetingContainer,
+        registerAsShared: Bool = true,
+        observeProtectedDataChanges: Bool = true
+    ) {
+        meetingStoreDirectory = meetingDirectory ?? Self.meetingDirectory()
+        self.protectedDataAvailability = protectedDataAvailability
+        self.persistentMeetingContainerFactory = persistentMeetingContainerFactory
+        self.registerAsShared = registerAsShared
+        self.observeProtectedDataChanges = observeProtectedDataChanges
+
         if Self.usesInMemoryUITestStore {
-            self.container = Self.buildInMemoryContainer()
+            container = Self.buildInMemoryContainer()
+        } else if let primaryContainer {
+            container = primaryContainer
         } else {
-            self.container = AppDataContainer.buildContainer()
+            container = AppDataContainer.buildContainer()
         }
-        AppDataContainer.shared = self
+
+        let protectedDataAvailable = self.protectedDataAvailability()
+        var meetingStore: ModelContainer
+        var meetingStoreIsPersistent = false
+        if Self.usesInMemoryUITestStore || !protectedDataAvailable {
+            meetingStore = Self.makeInMemoryMeetingContainer()
+        } else {
+            Self.prepareMeetingStoreDirectory(at: meetingStoreDirectory)
+            do {
+                if let persistent = try persistentMeetingContainerFactory(
+                    meetingStoreDirectory.appendingPathComponent("meeting_local.store"),
+                    protectedDataAvailable
+                ) {
+                    meetingStore = persistent
+                    meetingStoreIsPersistent = true
+                    Self.protectMeetingStoreContents(at: meetingStoreDirectory)
+                } else {
+                    meetingStore = Self.makeInMemoryMeetingContainer()
+                }
+            } catch {
+                Self.recordMigrationFailure(error, operation: "meetingContainerOpen")
+                meetingStore = Self.makeInMemoryMeetingContainer()
+            }
+        }
+        meetingContainer = meetingStore
+        hasPersistentMeetingStore = meetingStoreIsPersistent
+        meetingStoreGeneration = meetingStoreIsPersistent ? 1 : 0
+        if registerAsShared { AppDataContainer.shared = self }
+        if isMeetingStoreAvailable { configureVocabularyDependencies() }
+
+        if !Self.usesInMemoryUITestStore && (!isPrimaryStoreAvailable || !hasPersistentMeetingStore) {
+            if observeProtectedDataChanges { observeProtectedDataAvailability() }
+            if !protectedDataAvailable && self.protectedDataAvailability() {
+                handleProtectedDataAvailable()
+            }
+        }
     }
 
     // MARK: - Rebuild (동적 전환)
 
     /// Retry local persistence without switching data sets or synchronization policy.
+    @MainActor
     func rebuild() {
         HealthRoutineStore.shared.cancelRefresh()
         if Self.usesInMemoryUITestStore {
@@ -48,6 +118,8 @@ final class AppDataContainer: ObservableObject {
             try container.mainContext.save()
             container = try Self.makePrimaryContainer()
             rebuildID += 1
+            openMeetingStoreIfPossible()
+            if isPrimaryStoreAvailable && hasPersistentMeetingStore { stopObservingProtectedData() }
         } catch {
             Self.recordMigrationFailure(error, operation: "containerRebuild")
         }
@@ -284,43 +356,133 @@ final class AppDataContainer: ObservableObject {
         VocabularyObservation.self
     ])
 
-    lazy var meetingContainer: ModelContainer = {
-        if Self.usesInMemoryUITestStore {
-            let config = ModelConfiguration(
-                schema: Self.meetingSchema,
-                isStoredInMemoryOnly: true,
-                cloudKitDatabase: .none
-            )
-            return try! ModelContainer(for: Self.meetingSchema, configurations: [config])
-        }
-        let directory = AppDataContainer.meetingDirectory()
-        AppDataContainer.excludeFromBackup(directory)
-        AppDataContainer.setProtection(.complete, at: directory)
-        let url = directory.appendingPathComponent("meeting_local.store")
-        let config = ModelConfiguration(
-            schema: AppDataContainer.meetingSchema,
-            url: url,
+
+    private static func makeInMemoryMeetingContainer() -> ModelContainer {
+        let configuration = ModelConfiguration(
+            schema: meetingSchema,
+            isStoredInMemoryOnly: true,
             cloudKitDatabase: .none
         )
-        do {
-            let container = try ModelContainer(for: AppDataContainer.meetingSchema, configurations: [config])
-            AppDataContainer.protectMeetingStoreContents(at: directory)
-            return container
-        } catch {
-            DiagnosticRecorder.shared.record(
-                error: error,
-                component: "storage.swiftdata",
-                operation: "meetingContainerFallback"
+        return try! ModelContainer(for: meetingSchema, configurations: [configuration])
+    }
+
+    static func makePersistentMeetingContainer(
+        at storeURL: URL,
+        protectedDataAvailable: Bool
+    ) throws -> ModelContainer? {
+        guard protectedDataAvailable else { return nil }
+        let configuration = ModelConfiguration(
+            schema: meetingSchema,
+            url: storeURL,
+            cloudKitDatabase: .none
+        )
+        return try ModelContainer(for: meetingSchema, configurations: [configuration])
+    }
+
+    private static func prepareMeetingStoreDirectory(at directory: URL) {
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
             )
-            print("[MeetingContainer] initialization failed: \(error). Falling back to memory-only storage.")
-            let fallback = ModelConfiguration(
-                schema: AppDataContainer.meetingSchema,
-                isStoredInMemoryOnly: true,
-                cloudKitDatabase: .none
-            )
-            return try! ModelContainer(for: AppDataContainer.meetingSchema, configurations: [fallback])
         }
-    }()
+        excludeFromBackup(directory)
+        setProtection(.complete, at: directory)
+    }
+
+    private func observeProtectedDataAvailability() {
+        guard protectedDataObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        protectedDataObservers = [
+            center.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleProtectedDataAvailable()
+                }
+            },
+            // `isProtectedDataAvailable` can read false while the app is still launching, and the
+            // availability notification never follows when data was already unlocked. Activation
+            // re-probes only the meeting store; it must not rebuild a failed primary store.
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.openMeetingStoreIfPossible()
+                }
+            },
+        ]
+    }
+
+    @MainActor
+    func handleProtectedDataAvailable() {
+        guard protectedDataAvailability(),
+              !Self.usesInMemoryUITestStore else { return }
+        if container.configurations.contains(where: \.isStoredInMemoryOnly) {
+            rebuild()
+        } else {
+            openMeetingStoreIfPossible()
+        }
+    }
+
+    @MainActor
+    func retryMeetingStore() {
+        guard isPrimaryStoreAvailable else {
+            rebuild()
+            return
+        }
+        openMeetingStoreIfPossible()
+    }
+
+    @MainActor
+    private func openMeetingStoreIfPossible() {
+        guard !Self.usesInMemoryUITestStore,
+              !hasPersistentMeetingStore,
+              protectedDataAvailability() else { return }
+        Self.prepareMeetingStoreDirectory(at: meetingStoreDirectory)
+        do {
+            guard let persistent = try persistentMeetingContainerFactory(
+                meetingStoreDirectory.appendingPathComponent("meeting_local.store"),
+                protectedDataAvailability()
+            ) else { return }
+            Self.protectMeetingStoreContents(at: meetingStoreDirectory)
+            meetingContainer = persistent
+            hasPersistentMeetingStore = true
+            configureVocabularyDependencies()
+            meetingStoreGeneration &+= 1
+            if isPrimaryStoreAvailable { stopObservingProtectedData() }
+        } catch {
+            Self.recordMigrationFailure(error, operation: "meetingContainerReopen")
+        }
+    }
+
+    @MainActor
+    private func configureVocabularyDependencies() {
+        guard isMeetingStoreAvailable else {
+            vocabularyDependencies = nil
+            return
+        }
+        let service = UserVocabularyService(modelContainer: meetingContainer)
+        let queue = VocabularyEnrichmentQueue(service: service)
+        if registerAsShared {
+            FullCloudSyncService.shared.configure(vocabulary: service)
+        }
+        vocabularyDependencies = UserVocabularyDependencies(
+            service: service,
+            observer: .live(service: service, enqueue: { request in
+                await queue.enqueue(request)
+            })
+        )
+    }
+
+    private func stopObservingProtectedData() {
+        protectedDataObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        protectedDataObservers = []
+    }
 
     nonisolated static func meetingDirectory() -> URL {
         let directory = getStoreURL(name: "Meetings")

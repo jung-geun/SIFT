@@ -3,14 +3,18 @@ import Testing
 import SwiftData
 @testable import todo
 
-@Suite("Meeting analysis routing reasons")
-@MainActor
-struct MeetingAnalysisRoutingTests {
-    private let keys = [
-        SettingsStore.betaOpenAIEnabledKey,
-        SettingsStore.betaSelectedProviderKey
-    ]
+extension CloudSyncIsolationTests {
+    @Suite("Meeting analysis routing reasons")
+    @MainActor
+    struct MeetingAnalysisRoutingTests {
+        private let keys = [
+            SettingsStore.betaOpenAIEnabledKey,
+            SettingsStore.betaSelectedProviderKey
+        ]
+    }
+}
 
+extension CloudSyncIsolationTests.MeetingAnalysisRoutingTests {
     private func reset() {
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
     }

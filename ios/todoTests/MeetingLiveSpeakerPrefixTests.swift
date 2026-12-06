@@ -154,6 +154,42 @@ struct MeetingLiveSpeakerPrefixTests {
             startMs: 0, endMs: 2_000, intervals: [interval("A", 0, 2_000)], coveredThroughSample: 2_000 * 16
         ) == ["A"])
     }
+    @Test("partial updates index 1,500 entries against 3,000 speaker intervals")
+    func indexedIntervalProjection() {
+        var timeline = MeetingLiveSpeakerTimeline(meetingID: "mic", sessionID: UUID())
+        let intervals = (0..<3_000).map { index in
+            MeetingSpeakerInterval(
+                speakerID: "speaker-1",
+                startSample: Int64(index * 800),
+                endSample: Int64(index * 800 + 400)
+            )
+        }
+        update(&timeline, coverageMs: 150_000, closed: intervals)
+        var entries = (0..<1_500).map { index in
+            LiveTranscriptEntry(
+                id: "entry-\(index)", startMs: Int64(index * 100),
+                endMs: Int64((index + 1) * 100), text: "line \(index)", isFinal: true
+            )
+        }
+        var builder = MeetingLiveTranscriptRowBuilder()
+        let clock = ContinuousClock()
+        let initialStart = clock.now
+        let initialRows = builder.rows(for: entries, timeline: timeline)
+        let initialElapsed = initialStart.duration(to: clock.now)
+
+        entries[1_499] = LiveTranscriptEntry(
+            id: "entry-1499", startMs: 149_900, endMs: 150_000, text: "updated", isFinal: true
+        )
+        let updateStart = clock.now
+        let updatedRows = builder.rows(for: entries, timeline: timeline)
+        let updateElapsed = updateStart.duration(to: clock.now)
+
+        #expect(initialRows.count == 1_500)
+        #expect(updatedRows.last?.text == "updated")
+        #expect(initialElapsed < .seconds(1))
+        #expect(updateElapsed < .milliseconds(200))
+    }
+
 
     private func timedEntry() -> LiveTranscriptEntry {
         LiveTranscriptEntry(id: "timed", startMs: 0, endMs: 1_000, text: "first second", timedRuns: [

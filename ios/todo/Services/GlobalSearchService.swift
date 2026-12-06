@@ -168,7 +168,7 @@ enum GlobalSearchCorpusBuilder {
     static func build(
         appContainer: ModelContainer,
         emailContainer: ModelContainer,
-        meetingContainer: ModelContainer,
+        meetingContainer: ModelContainer?,
         mailAccess: MailboxCachedProviderAccess?
     ) throws -> [GlobalSearchDocument] {
         var documents: [GlobalSearchDocument] = []
@@ -195,13 +195,14 @@ enum GlobalSearchCorpusBuilder {
             }
         }
 
-        // 3. Meeting Corpus (Decoded result + Nonempty outcome check)
-        let meetingContext = meetingContainer.mainContext
-        let meetings = try meetingContext.fetch(FetchDescriptor<MeetingRecord>())
-        for meeting in meetings {
-            guard let result = meeting.result else { continue }
-            if let doc = buildMeetingDocument(meeting, result: result) {
-                documents.append(doc)
+        if let meetingContainer {
+            let meetingContext = meetingContainer.mainContext
+            let meetings = try meetingContext.fetch(FetchDescriptor<MeetingRecord>())
+            for meeting in meetings {
+                guard let result = meeting.result else { continue }
+                if let doc = buildMeetingDocument(meeting, result: result) {
+                    documents.append(doc)
+                }
             }
         }
 
@@ -212,7 +213,7 @@ enum GlobalSearchCorpusBuilder {
         _ key: GlobalSearchRecordKey,
         appContainer: ModelContainer,
         emailContainer: ModelContainer,
-        meetingContainer: ModelContainer,
+        meetingContainer: ModelContainer?,
         mailAccess: MailboxCachedProviderAccess?
     ) throws -> GlobalSearchResolvedRecord? {
         switch key {
@@ -247,6 +248,7 @@ enum GlobalSearchCorpusBuilder {
             return .mail(email)
 
         case .meeting(let meetingID):
+            guard let meetingContainer else { return nil }
             let context = meetingContainer.mainContext
             let descriptor = FetchDescriptor<MeetingRecord>(
                 predicate: #Predicate<MeetingRecord> { $0.meetingID == meetingID }

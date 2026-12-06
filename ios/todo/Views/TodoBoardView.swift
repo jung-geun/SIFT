@@ -56,6 +56,7 @@ struct TodoBoardCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openTodo) private var openTodo
+    @Environment(\.analyzingTodoIDs) private var analyzingTodoIDs
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -99,6 +100,13 @@ struct TodoBoardCardView: View {
                         .foregroundStyle(todo.isCompleted ? .secondary : .primary)
                         .lineLimit(3)
                         .multilineTextAlignment(.leading)
+
+                    if analyzingTodoIDs.contains(todo.id) {
+                        Label(AppLanguage.localized("todo.row.analyzing", defaultValue: "AI 분석 중", language: .current, comment: "Row is being analyzed by AI."), systemImage: "sparkles")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.accent)
+                            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    }
 
                     if hasMetadata {
                         VStack(alignment: .leading, spacing: 6) {

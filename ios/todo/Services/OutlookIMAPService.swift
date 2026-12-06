@@ -69,6 +69,11 @@ actor OutlookIMAPService: MailboxPagingProvider {
 
     private var isCommandBusy = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
+    private var sessionCredential: IMAPSessionCredential?
+    private var keepAliveTask: Task<Void, Never>?
+    /// Mapping folds every login failure into `.authenticationFailed`; only a
+    /// permanent rejection may discard the approved session credential.
+    private var lastLoginRejectedCredential = false
 
     init(transport: IMAPCommandTransport = NetworkIMAPCommandTransport(host: "outlook.office365.com", port: 993)) {
         self.transport = transport
@@ -154,9 +159,11 @@ actor OutlookIMAPService: MailboxPagingProvider {
         }
     }
 
+    /// Explicit sign-out: the session credential ends with the session.
     func disconnect() async {
         await acquireCommandTurn()
         defer { releaseCommandTurn() }
+        sessionCredential = nil
         await performDisconnect()
     }
 
@@ -231,22 +238,35 @@ actor OutlookIMAPService: MailboxPagingProvider {
         backgroundEnabled _: Bool,
         verifyingMessageRetrieval: Bool = false
     ) async throws {
-        generationToken += 1
-        await transport.close()
-        resetState()
-
+        await performDisconnect()
+        guard let canonical = OutlookIMAPCredentialStore.canonicalAccount(email) else {
+            throw OutlookIMAPError.missingCredential
+        }
+        if let cached = sessionCredential, cached.account == canonical {
+            do {
+                try await connectAndVerifyLegacyAuth(email: email, password: cached.password)
+                _ = try await selectInbox(verifyingMessageRetrieval: verifyingMessageRetrieval)
+                completeSession(account: canonical, password: cached.password)
+                return
+            } catch OutlookIMAPError.authenticationFailed where lastLoginRejectedCredential {
+                // A password replaced elsewhere must be re-read from the saved credential.
+                sessionCredential = nil
+                await performDisconnect()
+            }
+        } else {
+            sessionCredential = nil
+        }
         guard let password = try OutlookIMAPCredentialStore.credential(for: email) else {
             throw OutlookIMAPError.missingCredential
         }
         try await connectAndVerifyLegacyAuth(email: email, password: password)
         _ = try await selectInbox(verifyingMessageRetrieval: verifyingMessageRetrieval)
-        account = OutlookIMAPCredentialStore.canonicalAccount(email)
+        completeSession(account: canonical, password: password)
     }
 
     private func performAuthenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        generationToken += 1
-        await transport.close()
-        resetState()
+        await performDisconnect()
+        sessionCredential = nil
 
         let normalizedPassword = appPassword.replacingOccurrences(of: " ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,13 +280,52 @@ actor OutlookIMAPService: MailboxPagingProvider {
             for: email,
             backgroundEnabled: backgroundEnabled
         )
-        account = OutlookIMAPCredentialStore.canonicalAccount(email)
+        guard let canonical = OutlookIMAPCredentialStore.canonicalAccount(email) else { return }
+        completeSession(account: canonical, password: normalizedPassword)
     }
 
+    private func completeSession(account canonical: String, password: String) {
+        account = canonical
+        sessionCredential = IMAPSessionCredential(account: canonical, password: password)
+        startKeepAlive()
+    }
+
+    /// Ends the connection only. A dropped session keeps its approved credential so
+    /// quiet sync can reconnect; explicit `disconnect()` discards it.
     private func performDisconnect() async {
+        keepAliveTask?.cancel()
+        keepAliveTask = nil
         generationToken += 1
         await transport.close()
         resetState()
+    }
+
+    private func startKeepAlive() {
+        keepAliveTask?.cancel()
+        let generation = generationToken
+        keepAliveTask = Task { [weak self] in
+            while true {
+                do { try await Task.sleep(for: IMAPKeepAlive.interval) } catch { return }
+                guard let self, await self.sendKeepAlive(generation: generation) else { return }
+            }
+        }
+    }
+
+    /// Returns false once this session generation ended. Busy sessions already
+    /// carry traffic, so the probe never queues behind or delays real commands.
+    private func sendKeepAlive(generation: Int) async -> Bool {
+        guard generation == generationToken, account != nil else { return false }
+        guard !isCommandBusy else { return true }
+        await acquireCommandTurn()
+        defer { releaseCommandTurn() }
+        guard generation == generationToken, account != nil else { return false }
+        do {
+            _ = try await transport.execute("NOOP")
+            return true
+        } catch {
+            await performDisconnect()
+            return false
+        }
     }
 
     private func resetState() {
@@ -279,6 +338,7 @@ actor OutlookIMAPService: MailboxPagingProvider {
     }
 
     private func connectAndVerifyLegacyAuth(email: String, password: String) async throws {
+        lastLoginRejectedCredential = false
         var preAuthCapabilities: [String] = []
 
         if let probing = transport as? IMAPPreAuthCapabilityProbing {
@@ -298,6 +358,7 @@ actor OutlookIMAPService: MailboxPagingProvider {
             do {
                 try await transport.connect(username: email, password: password)
             } catch {
+                lastLoginRejectedCredential = (error as? GmailIMAPError) == .credentialRejected
                 let mappedError = mapAuthOrTransportError(error)
                 DiagnosticRecorder.shared.record(
                     error: mappedError,
@@ -340,6 +401,7 @@ actor OutlookIMAPService: MailboxPagingProvider {
                 try await probing.login(username: email, password: password)
             } catch {
                 await transport.close()
+                lastLoginRejectedCredential = (error as? GmailIMAPError) == .credentialRejected
                 let mappedError = mapAuthOrTransportError(error)
                 DiagnosticRecorder.shared.record(
                     error: mappedError,

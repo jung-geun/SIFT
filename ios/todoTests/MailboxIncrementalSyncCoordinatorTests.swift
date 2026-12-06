@@ -8,6 +8,7 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     var fetchInboxPageCalls: [String?] = []
     var fetchInboxUpdatesCalls: [String] = []
     var fetchInboxMessageIDsCalls: Int = 0
+    var readPriorities: [GmailIMAPReadPriority] = []
     var trashMessageIDs: [String] = []
 
     var pageResponses: [MailboxPage] = []
@@ -31,12 +32,14 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     }
 
     func fetchInboxPage(after cursor: String?) async throws -> MailboxPage {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxPageCalls.append(cursor)
         if !pageResponses.isEmpty { return pageResponses.removeFirst() }
         return MailboxPage(messages: [], nextCursor: nil, newestCursor: "baseline:1")
     }
 
     func fetchInboxUpdates(newerThan cursor: String) async throws -> MailboxPage {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxUpdatesCalls.append(cursor)
         if let updateError { throw updateError }
         if suspendNextUpdate {
@@ -68,12 +71,14 @@ final class ScriptedPagingProvider: MailboxPagingProvider {
     }
 
     func fetchInboxMessageIDs() async throws -> Set<String> {
+        readPriorities.append(GmailIMAPReadPriority.current)
         fetchInboxMessageIDsCalls += 1
         if let messageIDsError { throw messageIDsError }
         return messageIDsResponse
     }
 
     func fetchMessageContent(messageID: String) async throws -> MailboxMessageContent {
+        readPriorities.append(GmailIMAPReadPriority.current)
         contentCalls.append(messageID)
         if suspendNextContent {
             suspendNextContent = false
@@ -366,17 +371,17 @@ struct MailboxIncrementalSyncCoordinatorTests {
     @Test("drain loop stops at 10 page cap and second run resumes with 11th page")
     func tenPageCap() async throws {
         let defaults = makeDefaults()
-        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        defaults.set("user@outlook.com", forKey: "pieroot.todo.outlook.account")
         let cursorStore = MailboxUpdateCursorStore(defaults: defaults)
-        cursorStore.setCursor("42:100", for: .gmail, namespace: "user@gmail.com")
+        cursorStore.setCursor("42:100", for: .outlook, namespace: "user@outlook.com")
 
         let container = try makeContainer()
         let context = ModelContext(container)
         let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
 
-        let gmailProvider = ScriptedPagingProvider(provider: .gmail)
+        let outlookProvider = ScriptedPagingProvider(provider: .outlook)
         // 11 synthetic update pages
-        gmailProvider.updateResponses = (1...11).map { i in
+        outlookProvider.updateResponses = (1...11).map { i in
             MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:\(100 + i)", hasMoreUpdates: true)
         }
 
@@ -384,22 +389,22 @@ struct MailboxIncrementalSyncCoordinatorTests {
             cursorStore: cursorStore,
             localStore: localStore,
             makeContext: { context },
-            resolveProvider: { _ in gmailProvider },
+            resolveProvider: { _ in outlookProvider },
             ensureReady: { _, _, _ in true },
             defaults: defaults
         )
 
         // Run 1: should process 10 pages and stop
-        let res1 = await coordinator.sync(provider: .gmail)
+        let res1 = await coordinator.sync(provider: .outlook)
         #expect(res1 == true)
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 10)
-        #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:110")
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 10)
+        #expect(cursorStore.cursor(for: .outlook, namespace: "user@outlook.com") == "42:110")
 
         // Run 2: should process 11th page
-        let res2 = await coordinator.sync(provider: .gmail)
+        let res2 = await coordinator.sync(provider: .outlook)
         #expect(res2 == true)
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 12)
-        #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:111")
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 12)
+        #expect(cursorStore.cursor(for: .outlook, namespace: "user@outlook.com") == "42:111")
     }
 
     @Test("commit failure or provider error leaves prior durable cursor unchanged")
@@ -437,22 +442,26 @@ struct MailboxIncrementalSyncCoordinatorTests {
         #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:100")
 
         // 2. Provider / decoder error throws during fetchInboxUpdates
-        let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
+        let errorDefaults = makeDefaults()
+        errorDefaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let errorCursorStore = MailboxUpdateCursorStore(defaults: errorDefaults)
+        errorCursorStore.setCursor("42:100", for: .gmail, namespace: "user@gmail.com")
+        let localStore = MailboxLocalStore(defaults: errorDefaults, saveContext: { try $0.save() })
         let gmailProviderError = ScriptedPagingProvider(provider: .gmail)
         gmailProviderError.updateError = GmailIMAPError.invalidResponse
 
         let coordinatorError = MailboxIncrementalSyncCoordinator(
-            cursorStore: cursorStore,
+            cursorStore: errorCursorStore,
             localStore: localStore,
             makeContext: { context },
             resolveProvider: { _ in gmailProviderError },
             ensureReady: { _, _, _ in true },
-            defaults: defaults
+            defaults: errorDefaults
         )
 
         let resError = await coordinatorError.sync(provider: .gmail)
         #expect(resError == false)
-        #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:100")
+        #expect(errorCursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:100")
     }
 
     @Test("requiresInboxReconcile invokes message ID fetch and gates cursor advancement")
@@ -499,6 +508,14 @@ struct MailboxIncrementalSyncCoordinatorTests {
         context.insert(existingEmail)
         try context.save()
 
+        let successDefaults = makeDefaults()
+        successDefaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let successCursorStore = MailboxUpdateCursorStore(defaults: successDefaults)
+        successCursorStore.setCursor("42:100", for: .gmail, namespace: "user@gmail.com")
+        let successLocalStore = MailboxLocalStore(
+            defaults: successDefaults,
+            saveContext: { try $0.save() }
+        )
         let gmailProviderOK = ScriptedPagingProvider(provider: .gmail)
         gmailProviderOK.updateResponses = [
             MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:200", requiresInboxReconcile: true)
@@ -507,35 +524,35 @@ struct MailboxIncrementalSyncCoordinatorTests {
         gmailProviderOK.messageIDsResponse = ["active-1"]
 
         let coordinatorOK = MailboxIncrementalSyncCoordinator(
-            cursorStore: cursorStore,
-            localStore: localStore,
+            cursorStore: successCursorStore,
+            localStore: successLocalStore,
             makeContext: { context },
             resolveProvider: { _ in gmailProviderOK },
             ensureReady: { _, _, _ in true },
-            defaults: defaults
+            defaults: successDefaults
         )
 
         let resOK = await coordinatorOK.sync(provider: .gmail)
         #expect(resOK == true)
         #expect(gmailProviderOK.fetchInboxMessageIDsCalls == 1)
         #expect(!existingEmail.isInInbox)
-        #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:200")
+        #expect(successCursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:200")
     }
 
     @Test("minimum interval throttling and in-flight guard deduplicate sync calls")
     func throttlingGuards() async throws {
         let defaults = makeDefaults()
-        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        defaults.set("user@outlook.com", forKey: "pieroot.todo.outlook.account")
         let cursorStore = MailboxUpdateCursorStore(defaults: defaults)
-        cursorStore.setCursor("42:100", for: .gmail, namespace: "user@gmail.com")
+        cursorStore.setCursor("42:100", for: .outlook, namespace: "user@outlook.com")
 
         let container = try makeContainer()
         let context = ModelContext(container)
         let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
 
         var currentTime = Date(timeIntervalSince1970: 1_000_000)
-        let gmailProvider = ScriptedPagingProvider(provider: .gmail)
-        gmailProvider.updateResponses = [
+        let outlookProvider = ScriptedPagingProvider(provider: .outlook)
+        outlookProvider.updateResponses = [
             MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:101"),
             MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:102")
         ]
@@ -544,46 +561,146 @@ struct MailboxIncrementalSyncCoordinatorTests {
             cursorStore: cursorStore,
             localStore: localStore,
             makeContext: { context },
-            resolveProvider: { _ in gmailProvider },
+            resolveProvider: { _ in outlookProvider },
             ensureReady: { _, _, _ in true },
             defaults: defaults,
             now: { currentTime }
         )
 
         // Call 1 at time T=0
-        let r1 = await coordinator.sync(provider: .gmail, minimumInterval: 30)
+        let r1 = await coordinator.sync(provider: .outlook, minimumInterval: 30)
         #expect(r1 == true)
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 1)
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 1)
 
         // Call 2 at time T=10s (< 30s) -> throttled
         currentTime = Date(timeIntervalSince1970: 1_000_010)
-        let r2 = await coordinator.sync(provider: .gmail, minimumInterval: 30)
+        let r2 = await coordinator.sync(provider: .outlook, minimumInterval: 30)
         #expect(r2 == true) // Healthy throttling is not a synchronization failure.
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 1)
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 1)
 
         // Call 3 at time T=35s (>= 30s) -> allowed
         currentTime = Date(timeIntervalSince1970: 1_000_035)
-        let r3 = await coordinator.sync(provider: .gmail, minimumInterval: 30)
+        let r3 = await coordinator.sync(provider: .outlook, minimumInterval: 30)
         #expect(r3 == true)
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 2)
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 2)
 
         // Call 4 suspended mid-flight, Call 5 invoked concurrently -> deduplicated by in-flight guard
-        gmailProvider.suspendNextUpdate = true
+        outlookProvider.suspendNextUpdate = true
         let task4 = Task {
-            await coordinator.sync(provider: .gmail, minimumInterval: 0)
+            await coordinator.sync(provider: .outlook, minimumInterval: 0)
         }
-        await gmailProvider.waitUntilSuspended()
+        await outlookProvider.waitUntilSuspended()
 
-        let task5 = Task { await coordinator.sync(provider: .gmail, minimumInterval: 0) }
+        let task5 = Task { await coordinator.sync(provider: .outlook, minimumInterval: 0) }
         for _ in 0..<10 { await Task.yield() }
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 3)
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 3)
 
-        gmailProvider.resumeUpdate(with: MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:103"))
+        outlookProvider.resumeUpdate(with: MailboxPage(messages: [], nextCursor: nil, newestCursor: "42:103"))
         let r4 = await task4.value
         #expect(r4 == true)
         #expect(await task5.value)
-        #expect(gmailProvider.fetchInboxUpdatesCalls.count == 3)
-        #expect(cursorStore.cursor(for: .gmail, namespace: "user@gmail.com") == "42:103")
+        #expect(outlookProvider.fetchInboxUpdatesCalls.count == 3)
+        #expect(cursorStore.cursor(for: .outlook, namespace: "user@outlook.com") == "42:103")
+    }
+
+    @Test("Gmail discovery follows a persisted ten-minute cadence and explicit fetch bypasses it")
+    func gmailDiscoveryCadencePersistsAcrossCoordinators() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let cursorStore = MailboxUpdateCursorStore(defaults: defaults)
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        var currentTime = Date(timeIntervalSince1970: 2_000_000)
+
+        func makeCoordinator() -> MailboxIncrementalSyncCoordinator {
+            MailboxIncrementalSyncCoordinator(
+                cursorStore: cursorStore,
+                localStore: localStore,
+                makeContext: { context },
+                resolveProvider: { _ in provider },
+                ensureReady: { _, _, _ in true },
+                defaults: defaults,
+                enqueueAnalysis: { _, _ in },
+                now: { currentTime }
+            )
+        }
+
+        #expect(MailboxPagingPolicy.discoveryMinimumInterval(for: .gmail) == 10 * 60)
+        let coordinator = makeCoordinator()
+        #expect(await coordinator.discover(provider: .gmail))
+        #expect(provider.fetchInboxPageCalls.count == 1)
+        #expect(provider.fetchInboxUpdatesCalls.count == 1)
+        #expect(provider.readPriorities.allSatisfy { $0 == .background })
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
+
+        let restoredCoordinator = makeCoordinator()
+        currentTime = currentTime.addingTimeInterval(599)
+        #expect(await restoredCoordinator.discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 1)
+        #expect(await restoredCoordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 1)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await restoredCoordinator.discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 2)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await restoredCoordinator.sync(provider: .gmail, forceDiscovery: true))
+        #expect(provider.fetchInboxUpdatesCalls.count == 3)
+        #expect(provider.readPriorities.last == .foreground)
+        #expect(await restoredCoordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
+
+        currentTime = currentTime.addingTimeInterval(599)
+        #expect(await makeCoordinator().discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 3)
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await makeCoordinator().discover(provider: .gmail))
+        #expect(provider.fetchInboxUpdatesCalls.count == 4)
+
+        currentTime = currentTime.addingTimeInterval(601)
+        #expect(await restoredCoordinator.nextGmailDiscoveryPollDelay(discoverySucceeded: true) == 0)
+        #expect(
+            await restoredCoordinator.nextGmailDiscoveryPollDelay(discoverySucceeded: false)
+                == MailboxPagingPolicy.pollInterval
+        )
+
+    }
+
+    @Test("a Gmail readiness failure does not consume the discovery interval")
+    func gmailReadinessFailureDoesNotConsumeDiscoveryInterval() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let cursorStore = MailboxUpdateCursorStore(defaults: defaults)
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let localStore = MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() })
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        var currentTime = Date(timeIntervalSince1970: 3_000_000)
+        var isReady = false
+        let persistedAttemptKey = "pieroot.todo.mailbox.gmail.lastDiscovery.v1.user@gmail.com"
+        let coordinator = MailboxIncrementalSyncCoordinator(
+            cursorStore: cursorStore,
+            localStore: localStore,
+            makeContext: { context },
+            resolveProvider: { _ in provider },
+            ensureReady: { _, _, _ in isReady },
+            defaults: defaults,
+            enqueueAnalysis: { _, _ in },
+            now: { currentTime }
+        )
+
+        #expect(await coordinator.discover(provider: .gmail) == false)
+        #expect(provider.fetchInboxPageCalls.isEmpty)
+        #expect(defaults.object(forKey: persistedAttemptKey) == nil)
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
+
+        isReady = true
+        currentTime = currentTime.addingTimeInterval(1)
+        #expect(await coordinator.discover(provider: .gmail))
+        #expect(provider.fetchInboxPageCalls.count == 1)
+        #expect(defaults.object(forKey: persistedAttemptKey) as? Date == currentTime)
+        #expect(await coordinator.remainingDiscoveryInterval(for: .gmail, interval: 600) == 600)
     }
 
 }
@@ -949,7 +1066,7 @@ extension MailboxIncrementalSyncCoordinatorTests {
         }
         #expect(attempts <= 6)
         #expect(gmail.fetchInboxPageCalls.count == 1)
-        #expect(gmail.fetchInboxUpdatesCalls.count == 40)
+        #expect(gmail.fetchInboxUpdatesCalls.count == 3)
         #expect(outlook.fetchInboxPageCalls.isEmpty && outlook.contentCalls.isEmpty)
         // A successful explicit reconnect changes the session generation, so it
         // need not wait out a previous credential's account-local backoff.
@@ -1110,5 +1227,94 @@ extension MailboxIncrementalSyncCoordinatorTests {
         )
         #expect(await coordinator.prefetchBodies(provider: .gmail))
         #expect(provider.contentCalls.isEmpty)
+    }
+
+    @Test("unreadable bodies wait out the retry cooldown instead of re-downloading every poll")
+    func unreadableBodiesRespectRetryCooldown() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        try insertBodyBacklog(2, in: ModelContext(container))
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        provider.contentErrors["1"] = GmailIMAPError.noSelectableTextPart
+        provider.contentErrors["2"] = GmailIMAPError.noSelectableTextPart
+        var time = Date(timeIntervalSince1970: 50_000)
+        func round() async -> Int {
+            let context = ModelContext(container)
+            let coordinator = MailboxIncrementalSyncCoordinator(
+                localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+                makeContext: { context }, resolveProvider: { _ in provider },
+                ensureReady: { _, _, _ in true }, defaults: defaults, now: { time }
+            )
+            let before = provider.contentCalls.count
+            _ = await coordinator.prefetchBodies(provider: .gmail)
+            return provider.contentCalls.count - before
+        }
+        #expect(await round() == 2)
+        for _ in 0..<5 {
+            time = time.addingTimeInterval(MailboxPagingPolicy.pollInterval)
+            #expect(await round() == 0)
+        }
+        time = time.addingTimeInterval(MailboxPagingPolicy.bodyPrefetchRetryCooldown)
+        #expect(await round() == 2)
+    }
+
+    @Test("a transient body failure stays eligible on the next poll instead of waiting out the cooldown")
+    func transientBodyFailureIsNotCooledDown() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        try insertBodyBacklog(1, in: ModelContext(container))
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        provider.contentErrors["1"] = GmailIMAPError.transport("Synthetic offline")
+        var time = Date(timeIntervalSince1970: 60_000)
+        func round() async -> Bool {
+            let context = ModelContext(container)
+            let coordinator = MailboxIncrementalSyncCoordinator(
+                localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+                makeContext: { context }, resolveProvider: { _ in provider },
+                ensureReady: { _, _, _ in true }, defaults: defaults, now: { time }
+            )
+            return await coordinator.prefetchBodies(provider: .gmail)
+        }
+        #expect(!(await round()))
+        provider.contentErrors["1"] = nil
+        time = time.addingTimeInterval(MailboxPagingPolicy.pollInterval)
+        #expect(await round())
+        #expect(provider.contentCalls == ["1", "1"])
+        #expect(try ModelContext(container).fetch(FetchDescriptor<EmailMessage>()).first?.hasCompleteBody == true)
+    }
+
+    @Test("a prefetch batch pages past rows that already carry a current analysis")
+    func prefetchPagesPastCurrentlyAnalyzedRows() async throws {
+        let defaults = makeDefaults()
+        defaults.set("user@gmail.com", forKey: "pieroot.todo.imap.account")
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let analyzedCount = MailboxPagingPolicy.bodyPrefetchScanPageSize * 2 + 3
+        for index in 1...analyzedCount {
+            // Newer than the backlog below, so they sort first in every page.
+            let email = EmailMessage(
+                id: "analyzed-\(index)", subject: "Subject \(index)", body: "Synced body \(index)",
+                receivedAt: Date(timeIntervalSince1970: 10_000 + Double(index)),
+                provider: .gmail, rawMessageID: "a\(index)", isInInbox: true,
+                sourceAccountNamespace: "user@gmail.com"
+            )
+            email.analysisState = .analyzed
+            email.analysisVersion = EmailAnalysisContract.summaryContractVersion
+            email.analysisSummary = "Synced summary"
+            email.analyzedBodyFingerprint = EmailAnalysisContract.fingerprint(subject: email.subject, body: email.body)
+            context.insert(email)
+        }
+        try context.save()
+        try insertBodyBacklog(3, in: context)
+        let provider = ScriptedPagingProvider(provider: .gmail)
+        let coordinator = MailboxIncrementalSyncCoordinator(
+            localStore: MailboxLocalStore(defaults: defaults, saveContext: { try $0.save() }),
+            makeContext: { context }, resolveProvider: { _ in provider },
+            ensureReady: { _, _, _ in true }, defaults: defaults, enqueueAnalysis: { _, _ in }
+        )
+        #expect(await coordinator.prefetchBodies(provider: .gmail))
+        #expect(provider.contentCalls == ["3", "2", "1"])
     }
 }

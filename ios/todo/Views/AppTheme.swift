@@ -102,10 +102,15 @@ private struct AppGroupedContentStyle: ViewModifier {
 
 private struct AppContentSpacing: ViewModifier {
     let horizontalInset: CGFloat
+    @State private var safeArea = EdgeInsets()
 
     func body(content: Content) -> some View {
         content
-            .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
+            // Explicit list margins replace the system's safe-area margins, so add the
+            // landscape sensor-housing inset back; otherwise rows slide under the Dynamic Island.
+            .contentMargins(.leading, horizontalInset + safeArea.leading, for: .scrollContent)
+            .contentMargins(.trailing, horizontalInset + safeArea.trailing, for: .scrollContent)
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { safeArea = $0 }
             .listSectionSpacing(AppTheme.Spacing.section)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 52)

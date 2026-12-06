@@ -19,6 +19,48 @@ struct MeetingConversationTimelineTests {
         #expect(system.liveTranscriptRows[0].startMs == 1_000)
     }
 
+    @Test("Live transcript projection handles 3,000 rows without giant turns")
+    func longLiveTranscriptProjection() {
+        let rows = (0..<3_000).map { index in
+            MeetingLiveTranscriptRow(
+                id: "row-\(index)",
+                startMs: Int64(index * 1_000),
+                endMs: Int64((index + 1) * 1_000),
+                text: "Transcript sentence \(index)",
+                speakerIDs: ["speaker-1"]
+            )
+        }
+        let track = live("mic", rows: rows)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let timeline = MeetingConversationTimeline.live([track])
+        let turns = MeetingConversationTimeline.groupTurns(
+            timeline.rows, presentation: timeline.speakerPresentation
+        )
+        let displays = MeetingLiveTranscriptTurnDisplay.make(turns: turns, tracks: [track])
+        let elapsed = start.duration(to: clock.now)
+
+        #expect(timeline.rows.count == 3_000)
+        #expect(turns.count == 94)
+        #expect(turns.allSatisfy { $0.rows.count <= 32 })
+        #expect(displays.last?.text.contains("Transcript sentence 2999") == true)
+        #expect(displays.compactMap(\.sourceLabel).count == 1)
+        #expect(displays.last?.time == "49:36")
+        #expect(elapsed < .seconds(1))
+
+        // A new result changes only the open last turn; earlier turns stay equal,
+        // so equatable rows skip re-rendering them.
+        let appended = live("mic", rows: rows + [MeetingLiveTranscriptRow(
+            id: "row-3000", startMs: 3_000_000, endMs: 3_001_000,
+            text: "Transcript sentence 3000", speakerIDs: ["speaker-1"])])
+        let nextTimeline = MeetingConversationTimeline.live([appended])
+        let next = MeetingLiveTranscriptTurnDisplay.make(
+            turns: MeetingConversationTimeline.groupTurns(nextTimeline.rows, presentation: nextTimeline.speakerPresentation),
+            tracks: [appended])
+        #expect(Array(next.prefix(displays.count - 1)) == Array(displays.dropLast()))
+        #expect(next.last != displays.last)
+    }
+
     @Test("sub-millisecond origins survive offset addition and endpoint ties")
     func sampleBoundaries() {
         let early = live("z", offset: 15, rows: [row("early", 0, 1, "early")])

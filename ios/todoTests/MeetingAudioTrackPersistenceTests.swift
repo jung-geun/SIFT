@@ -397,7 +397,8 @@ struct MeetingAudioTrackPersistenceTests {
         #expect(saved.status == .transcriptFinalizationFailed)
         #expect(saved.audioManifest == pending.manifest)
         #expect(try record(artifact.meetingID, in: context).automaticLanguageDetection == automatic)
-        #expect(MeetingCaptureRecoveryStore.scan(rootURL: root).recoveries.isEmpty)
+        // Saved-audio transcription is still pending, so the marker stays until it commits.
+        #expect(MeetingCaptureRecoveryStore.scan(rootURL: root).recoveries.map(\.meetingID) == [child.meetingID])
     }
 
     @Test("active recovery stops at unreadable full-boundary tail and does not bridge a partial part")

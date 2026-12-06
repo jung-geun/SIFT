@@ -65,7 +65,7 @@ nonisolated enum MeetingDeletionFence {
     ) throws {
         try checkAuthorization(isAuthorized)
         guard try isDeleted(meetingID: meetingID, rootURL: rootURL) else { return }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         let directory = root.appendingPathComponent(meetingID, isDirectory: true)
         guard directory.resolvingSymlinksInPath().path == directory.path else { throw CloudFileError.invalidPath }
         if try exists(directory) {
@@ -91,7 +91,7 @@ nonisolated enum MeetingDeletionFence {
     private static func fenceURL(meetingID: String, rootURL: URL) throws -> URL {
         try validateID(meetingID)
         guard rootURL.isFileURL else { throw CloudFileError.invalidPath }
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let root = rootURL.canonicalFileURL
         let url = root.appendingPathComponent(directoryName, isDirectory: true).appendingPathComponent(meetingID)
         guard url.resolvingSymlinksInPath().path == url.path else { throw CloudFileError.invalidPath }
         return url

@@ -4,9 +4,17 @@ import SwiftData
 import Testing
 @testable import todo
 
-@Suite("Local meeting audio import")
-@MainActor
-struct MeetingAudioImportTests {
+extension CloudSyncIsolationTests {
+    @Suite("Local meeting audio import")
+    @MainActor
+    struct MeetingAudioImportTests {}
+
+    @Suite("Imported recording offline retry")
+    @MainActor
+    struct MeetingAudioImportRetryTests {}
+}
+
+extension CloudSyncIsolationTests.MeetingAudioImportTests {
     private struct Fixture {
         let directory: URL
         let root: URL
@@ -311,9 +319,7 @@ struct MeetingAudioImportTests {
     }
 }
 
-@Suite("Imported recording offline retry")
-@MainActor
-struct MeetingAudioImportRetryTests {
+extension CloudSyncIsolationTests.MeetingAudioImportRetryTests {
     @Test("normal offline orchestration replaces an imported empty base without inventing Apple provenance", arguments: [false, true])
     func offlineCommitUsesNormalMeetingContract(automatic: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("import-retry-\(UUID().uuidString)", isDirectory: true)

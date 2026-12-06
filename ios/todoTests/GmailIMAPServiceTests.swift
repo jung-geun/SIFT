@@ -158,6 +158,90 @@ struct GmailIMAPServiceTests {
         }
     }
 
+    @Test("an approved mail session reconnects quietly until explicit disconnect or rejection")
+    func approvedSessionReconnectsWithoutRepeatedApproval() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            let account = "session-\(UUID().uuidString.lowercased())@example.com"
+            let credentialDefaults = UserDefaults.standard
+            let pointerKey = IMAPCredentialStore.activeSlotKey(for: account)
+            let priorPointer = credentialDefaults.object(forKey: pointerKey)
+            defer {
+                if let priorPointer { credentialDefaults.set(priorPointer, forKey: pointerKey) }
+                else { credentialDefaults.removeObject(forKey: pointerKey) }
+            }
+            credentialDefaults.set("a", forKey: pointerKey)
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 0)
+            let service = GmailIMAPService(transport: transport)
+            var reads = 0
+            func quietReconnect() async throws {
+                try await KeychainStore.withoutAuthenticationUI {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+            func approvedReconnect() async throws {
+                try await KeychainStore.withApprovedAuthentication(purpose: "Restore the fixture mail connection.") {
+                    try await service.ensureAuthenticated(email: account, backgroundEnabled: false)
+                }
+            }
+
+            try await KeychainStore.withSecurityOperationForTesting({ _, query, _ in
+                reads += 1
+                let context = query[kSecUseAuthenticationContext as String] as? LAContext
+                guard context?.interactionNotAllowed == false else { return (errSecInteractionNotAllowed, nil) }
+                return (errSecSuccess, Data("fixture-app-password".utf8) as NSData)
+            }) {
+                try await approvedReconnect()
+                #expect(reads == 1)
+
+                // A dropped connection reconnects without another protected read.
+                await transport.close()
+                #expect(await service.authenticatedAccount == nil)
+                try await quietReconnect()
+                #expect(reads == 1)
+                #expect(await service.authenticatedAccount == account)
+
+                // A rejected session password defers to the protected saved credential.
+                await transport.close()
+                transport.addRoute(matching: "LOGIN", response: ["A0001 NO [AUTHENTICATIONFAILED] Invalid credentials"], once: true)
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 2)
+                #expect(await service.authenticatedAccount == nil)
+
+                // Explicit sign-out discards the approved session credential.
+                try await approvedReconnect()
+                #expect(reads == 3)
+                await service.disconnect()
+                await #expect(throws: KeychainStoreError.authenticationRequired) { try await quietReconnect() }
+                #expect(reads == 4)
+            }
+        }
+    }
+
+    @Test("mail approval stays hidden until the user opens the request")
+    func mailApprovalRequiresExplicitPresentation() throws {
+        let suiteName = "MailApprovalPresentationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let account = "approval-\(UUID().uuidString.lowercased())@example.com"
+        defaults.set(account, forKey: "pieroot.todo.imap.account")
+
+        let center = MailCredentialApprovalCenter(defaults: defaults)
+        center.requireMailApproval(provider: .gmail, namespace: account, restoring: true)
+        #expect(center.requests.count == 1)
+        #expect(!center.isPresented)
+
+        center.enterForeground()
+        #expect(!center.isPresented)
+        center.present()
+        #expect(center.isPresented)
+
+        center.resolveMailApproval(provider: .gmail, namespace: account)
+        #expect(center.requests.isEmpty)
+        #expect(!center.isPresented)
+    }
+
     @Test("connection verification fails closed and preserves the saved password", arguments: ["denied", "disconnected", "missingHeaders", "missingIdentity"], [false, true])
     func connectionVerificationFailsClosed(failure: String, replacingPassword: Bool) async throws {
         try await AIProviderTestIsolation.shared.withLock {
@@ -197,6 +281,170 @@ struct GmailIMAPServiceTests {
             try await service.validateConnection(email: email, backgroundEnabled: false)
             #expect(await service.authenticatedAccount == email)
         }
+    }
+
+    @Test("Gmail validation reuses a live session without rereading the stored credential")
+    func validateLiveGmailSessionWithoutReauthentication() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            try setupCredentials()
+            defer { cleanupCredentials() }
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 1)
+            transport.addRoute(matching: "FETCH *", response: [
+                "* 1 FETCH (UID 7 X-GM-MSGID 900 BODY[HEADER.FIELDS] \(literal("Subject: Mail\r\n\r\n")))",
+                "A0002 OK FETCH"
+            ], once: true)
+            let service = GmailIMAPService(transport: transport)
+            try await service.authenticate(email: email, backgroundEnabled: false)
+
+            let closeCount = transport.commands.filter { $0 == "CLOSE" }.count
+            let loginCount = transport.commands.filter { $0.hasPrefix("LOGIN ") }.count
+            try await service.validateConnection(email: email, backgroundEnabled: false)
+
+            #expect(await service.authenticatedAccount == email)
+            #expect(transport.commands.filter { $0 == "CLOSE" }.count == closeCount)
+            #expect(transport.commands.filter { $0.hasPrefix("LOGIN ") }.count == loginCount)
+            #expect(transport.commands.filter { $0.hasPrefix("FETCH *") }.count == 1)
+        }
+    }
+
+    @Test("cancelling a rate-limited validation preserves a live Gmail session")
+    func cancelledValidationWaitPreservesLiveSession() async throws {
+        try await AIProviderTestIsolation.shared.withLock {
+            try setupCredentials()
+            defer { cleanupCredentials() }
+
+            let suiteName = "CancelledGmailValidationTests.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let recentReads = Array(
+                repeating: Date(),
+                count: GmailIMAPReadBudget.maximumReadsPerMinute
+            )
+            defaults.set(recentReads, forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey)
+
+            let transport = ScriptedIMAPTransport()
+            setupAuth(transport: transport, messageCount: 1)
+            let service = GmailIMAPService(
+                transport: transport,
+                readLimiter: GmailIMAPReadLimiter(defaults: defaults)
+            )
+            try await service.authenticate(email: email, backgroundEnabled: false)
+            let closeCount = transport.commands.filter { $0 == "CLOSE" }.count
+
+            let validation = Task {
+                try await service.validateConnection(email: email, backgroundEnabled: false)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+            validation.cancel()
+            await #expect(throws: CancellationError.self) {
+                try await validation.value
+            }
+            #expect(await service.authenticatedAccount == email)
+            #expect(transport.commands.filter { $0 == "CLOSE" }.count == closeCount)
+            #expect(
+                defaults.array(forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey) as? [Date]
+                    == recentReads
+            )
+        }
+    }
+
+    @Test("Gmail read budget caps six rolling reads and persists across restart")
+    func gmailReadBudgetCapsRollingWindowAndPersists() async throws {
+        let suiteName = "GmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let start = Date(timeIntervalSince1970: 100_000)
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+
+        var reservations = [Date]()
+        for _ in 0..<12 {
+            if let reservation = await limiter.reserveReadOperation(at: start) {
+                reservations.append(reservation)
+            }
+        }
+        #expect(reservations.count == GmailIMAPReadBudget.maximumReadsPerMinute)
+
+        for windowStart in reservations {
+            let readsInWindow = reservations.filter {
+                $0 >= windowStart && $0 < windowStart.addingTimeInterval(60)
+            }.count
+            #expect(readsInWindow <= GmailIMAPReadBudget.maximumReadsPerMinute)
+        }
+
+        let persistedReads = try #require(
+            defaults.array(forKey: GmailIMAPReadLimiter.recentReadsPersistenceKey) as? [Date]
+        )
+        #expect(persistedReads.count == GmailIMAPReadBudget.maximumReadsPerMinute)
+        let restoredLimiter = GmailIMAPReadLimiter(defaults: defaults)
+        #expect(await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(5)) == nil)
+        #expect(await restoredLimiter.reserveReadOperation(at: start.addingTimeInterval(60.1)) != nil)
+    }
+
+    @Test("automatic Gmail reads leave two rolling-window slots for foreground actions")
+    func gmailBackgroundReadsReserveForegroundCapacity() async throws {
+        let suiteName = "GmailReadPriorityTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 150_000)
+
+        for _ in 0..<GmailIMAPReadBudget.maximumBackgroundReadsPerMinute {
+            #expect(
+                await limiter.reserveReadOperation(at: start, priority: .background) != nil
+            )
+        }
+        #expect(await limiter.reserveReadOperation(at: start, priority: .background) == nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) != nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) != nil)
+        #expect(await limiter.reserveReadOperation(at: start, priority: .foreground) == nil)
+        #expect(
+            await limiter.reserveReadOperation(
+                at: start.addingTimeInterval(60.1),
+                priority: .background
+            ) != nil
+        )
+    }
+
+    @Test("legacy Gmail spacing state migrates conservatively into the rolling budget")
+    func legacyGmailReadBudgetMigrationPreservesRecentReads() async throws {
+        let suiteName = "LegacyGmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let start = Date(timeIntervalSince1970: 175_000)
+        defaults.set(
+            start.addingTimeInterval(10.1),
+            forKey: GmailIMAPReadLimiter.legacyPersistenceKey
+        )
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+
+        #expect(defaults.object(forKey: GmailIMAPReadLimiter.legacyPersistenceKey) == nil)
+        #expect(await limiter.reserveReadOperation(at: start.addingTimeInterval(5)) == nil)
+        #expect(await limiter.reserveReadOperation(at: start.addingTimeInterval(61)) != nil)
+    }
+
+    @Test("concurrent Gmail read reservations stay inside the six-per-minute cap")
+    func concurrentGmailReadReservationsStayWithinCap() async throws {
+        let suiteName = "ConcurrentGmailReadBudgetTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let limiter = GmailIMAPReadLimiter(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 200_000)
+
+        let reservations = await withTaskGroup(of: Date?.self, returning: [Date].self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    await limiter.reserveReadOperation(at: start, priority: .foreground)
+                }
+            }
+            var results = [Date]()
+            for await result in group {
+                if let result { results.append(result) }
+            }
+            return results.sorted()
+        }
+        #expect(reservations.count == GmailIMAPReadBudget.maximumReadsPerMinute)
     }
 
     @Test("verifies readable and explicitly empty inboxes before saving", arguments: [UInt32(0), UInt32(1)])

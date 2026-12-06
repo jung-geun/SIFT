@@ -8,6 +8,20 @@ nonisolated protocol IMAPCommandTransport: Sendable {
     func close() async
 }
 
+/// Password approved for this process's live mail session. It is reused only to
+/// reconnect the same canonical account after a dropped connection, never persisted,
+/// and discarded on explicit disconnect, account change, or credential rejection.
+nonisolated struct IMAPSessionCredential: Sendable {
+    let account: String
+    let password: String
+}
+
+nonisolated enum IMAPKeepAlive {
+    /// Below common NAT/server idle limits, so an idle session survives instead of
+    /// forcing a reconnect that may need the protected credential again.
+    static let interval: Duration = .seconds(240)
+}
+
 nonisolated enum GmailIMAPError: LocalizedError, Equatable, Sendable {
     case missingCredential
     case invalidResponse
@@ -434,11 +448,127 @@ actor NetworkIMAPCommandTransport: IMAPPreAuthCapabilityProbing {
     }
 }
 
+/// Automatic mailbox work leaves two of six per-install Gmail read slots available
+/// for foreground actions. Google publishes no per-minute IMAP request quota.
+nonisolated enum GmailIMAPReadPriority: Sendable, Equatable {
+    case foreground
+    case background
+
+    @TaskLocal static var current: Self = .foreground
+}
+
+nonisolated struct GmailIMAPReadBudget: Sendable {
+    nonisolated static let maximumReadsPerMinute = 6
+    nonisolated static let maximumBackgroundReadsPerMinute = 4
+    nonisolated static let rollingWindow: TimeInterval = 60
+    nonisolated static let boundarySafetyMargin: TimeInterval = 0.1
+
+    private(set) var recentReadAt: [Date]
+    private(set) var recentBackgroundReadAt: [Date]
+
+    init(recentReadAt: [Date] = [], recentBackgroundReadAt: [Date] = []) {
+        self.recentReadAt = recentReadAt
+        self.recentBackgroundReadAt = recentBackgroundReadAt
+    }
+
+    mutating func reserve(at now: Date, priority: GmailIMAPReadPriority) -> Date? {
+        prune(at: now)
+        guard hasCapacity(priority) else { return nil }
+        recentReadAt.append(now)
+        if priority == .background {
+            recentBackgroundReadAt.append(now)
+        }
+        return now
+    }
+
+    mutating func nextAvailableAt(at now: Date, priority: GmailIMAPReadPriority) -> Date {
+        prune(at: now)
+        guard !hasCapacity(priority) else { return now }
+        let blockingReads = priority == .background
+            && recentBackgroundReadAt.count >= Self.maximumBackgroundReadsPerMinute
+            ? recentBackgroundReadAt
+            : recentReadAt
+        return (blockingReads.min() ?? now)
+            .addingTimeInterval(Self.rollingWindow + Self.boundarySafetyMargin)
+    }
+
+    private func hasCapacity(_ priority: GmailIMAPReadPriority) -> Bool {
+        recentReadAt.count < Self.maximumReadsPerMinute
+            && (priority == .foreground
+                || recentBackgroundReadAt.count < Self.maximumBackgroundReadsPerMinute)
+    }
+
+    private mutating func prune(at now: Date) {
+        recentReadAt.removeAll { now.timeIntervalSince($0) >= Self.rollingWindow }
+        recentBackgroundReadAt.removeAll { now.timeIntervalSince($0) >= Self.rollingWindow }
+    }
+}
+
+actor GmailIMAPReadLimiter {
+    nonisolated static let recentReadsPersistenceKey = "pieroot.todo.gmail.readBudget.recentReads.v2"
+    nonisolated static let recentBackgroundReadsPersistenceKey =
+        "pieroot.todo.gmail.readBudget.recentBackgroundReads.v2"
+    nonisolated static let legacyPersistenceKey = "pieroot.todo.gmail.readBudget.nextReadAt.v1"
+
+    private let defaults: UserDefaults
+    private var budget: GmailIMAPReadBudget
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        var recentReads = defaults.array(forKey: Self.recentReadsPersistenceKey) as? [Date] ?? []
+        let recentBackgroundReads =
+            defaults.array(forKey: Self.recentBackgroundReadsPersistenceKey) as? [Date] ?? []
+        if recentReads.isEmpty,
+           let legacyNextReadAt = defaults.object(forKey: Self.legacyPersistenceKey) as? Date {
+            let lastLegacyReservation = legacyNextReadAt.addingTimeInterval(-10.1)
+            let legacyReadCount = GmailIMAPReadBudget.maximumReadsPerMinute
+            recentReads = (0..<legacyReadCount).map { index in
+                lastLegacyReservation.addingTimeInterval(-Double(legacyReadCount - index - 1) * 10.1)
+            }
+            defaults.set(recentReads, forKey: Self.recentReadsPersistenceKey)
+            defaults.set(recentBackgroundReads, forKey: Self.recentBackgroundReadsPersistenceKey)
+        }
+        if defaults.object(forKey: Self.legacyPersistenceKey) != nil {
+            defaults.removeObject(forKey: Self.legacyPersistenceKey)
+        }
+        budget = GmailIMAPReadBudget(
+            recentReadAt: recentReads,
+            recentBackgroundReadAt: recentBackgroundReads
+        )
+    }
+
+    func waitUntilAvailable(priority: GmailIMAPReadPriority) async throws {
+        while true {
+            try Task.checkCancellation()
+            let now = Date()
+            let availableAt = budget.nextAvailableAt(at: now, priority: priority)
+            if availableAt <= now { return }
+            try await Task.sleep(for: .seconds(availableAt.timeIntervalSince(now)))
+        }
+    }
+
+    func reserveReadOperation(
+        at now: Date,
+        priority: GmailIMAPReadPriority = .foreground
+    ) -> Date? {
+        guard let reservedAt = budget.reserve(at: now, priority: priority) else { return nil }
+        persistBudget()
+        return reservedAt
+    }
+
+
+    private func persistBudget() {
+        defaults.set(budget.recentReadAt, forKey: Self.recentReadsPersistenceKey)
+        defaults.set(budget.recentBackgroundReadAt, forKey: Self.recentBackgroundReadsPersistenceKey)
+    }
+}
+
 actor GmailIMAPService: MailboxPagingProvider {
     static let shared = GmailIMAPService()
     let provider: MailProvider = .gmail
 
     private let transport: IMAPCommandTransport
+    private let readLimiter: GmailIMAPReadLimiter?
     private static let metadataFetchAttributes = "(UID FLAGS X-GM-MSGID X-GM-THRID INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID DATE)])"
     private var account: String?
     private var uidValidity: String?
@@ -456,9 +586,17 @@ actor GmailIMAPService: MailboxPagingProvider {
     /// every `await transport.execute` allows exactly that, so whole sequences take turns.
     private var isCommandBusy = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
+    private var sessionCredential: IMAPSessionCredential?
+    private var keepAliveTask: Task<Void, Never>?
 
-    init(transport: IMAPCommandTransport = NetworkIMAPCommandTransport()) {
+    init() {
+        self.transport = NetworkIMAPCommandTransport()
+        self.readLimiter = GmailIMAPReadLimiter()
+    }
+
+    init(transport: IMAPCommandTransport, readLimiter: GmailIMAPReadLimiter? = nil) {
         self.transport = transport
+        self.readLimiter = readLimiter
     }
     var authenticatedAccount: String? {
         get async {
@@ -494,6 +632,37 @@ actor GmailIMAPService: MailboxPagingProvider {
         }
     }
 
+    private func acquireReadCommandTurn(requireAuthenticatedAccount: Bool = true) async throws {
+        let accountAtRequest = account
+        let generationAtRequest = generationToken
+        let priority = GmailIMAPReadPriority.current
+        while true {
+            try Task.checkCancellation()
+            try await readLimiter?.waitUntilAvailable(priority: priority)
+            await acquireCommandTurn()
+            do {
+                try Task.checkCancellation()
+                if requireAuthenticatedAccount,
+                   let accountAtRequest,
+                   account != accountAtRequest || generationToken != generationAtRequest {
+                    throw CancellationError()
+                }
+                if requireAuthenticatedAccount, account == nil {
+                    throw GmailIMAPError.missingCredential
+                }
+                if let readLimiter,
+                   await readLimiter.reserveReadOperation(at: Date(), priority: priority) == nil {
+                    releaseCommandTurn()
+                    continue
+                }
+                return
+            } catch {
+                releaseCommandTurn()
+                throw error
+            }
+        }
+    }
+
     // MARK: - Public gated entry points
     //
     // Every method that touches `transport` is gated so a whole command sequence takes
@@ -523,15 +692,23 @@ actor GmailIMAPService: MailboxPagingProvider {
 
     /// Connection settings require proof of message access, not only a successful LOGIN.
     func validateConnection(email: String, backgroundEnabled: Bool) async throws {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn(requireAuthenticatedAccount: false)
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         do {
-            try await performAuthenticate(
-                email: email,
-                backgroundEnabled: backgroundEnabled,
-                verifyingMessageRetrieval: true
-            )
+            let canonicalAccount = IMAPCredentialStore.canonicalAccount(email)
+            if account == canonicalAccount, await transport.isConnected {
+                _ = try await selectInbox(verifyingMessageRetrieval: true)
+            } else {
+                try await performAuthenticate(
+                    email: email,
+                    backgroundEnabled: backgroundEnabled,
+                    verifyingMessageRetrieval: true
+                )
+            }
+        } catch is CancellationError {
+            if !(await transport.isConnected) { await performDisconnect() }
+            throw CancellationError()
         } catch {
             await performDisconnect()
             throw error
@@ -539,7 +716,7 @@ actor GmailIMAPService: MailboxPagingProvider {
     }
 
     func authenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn(requireAuthenticatedAccount: false)
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         do {
@@ -550,35 +727,38 @@ actor GmailIMAPService: MailboxPagingProvider {
         }
     }
 
+
+    /// Explicit sign-out: the session credential ends with the session.
     func disconnect() async {
         await acquireCommandTurn()
         defer { releaseCommandTurn() }
+        sessionCredential = nil
         await performDisconnect()
     }
 
     func fetchInboxPage(after cursor: String?) async throws -> MailboxPage {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxPage(after: cursor)
     }
 
     func fetchInboxUpdates(newerThan cursor: String) async throws -> MailboxPage {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxUpdates(newerThan: cursor)
     }
 
     func fetchInboxMessageIDs() async throws -> Set<String> {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchInboxMessageIDs()
     }
 
     func fetchMessageContent(messageID: String) async throws -> MailboxMessageContent {
-        await acquireCommandTurn()
+        try await acquireReadCommandTurn()
         defer { releaseCommandTurn() }
         try Task.checkCancellation()
         return try await performFetchMessageContent(messageID: messageID)
@@ -627,52 +807,67 @@ actor GmailIMAPService: MailboxPagingProvider {
         backgroundEnabled _: Bool,
         verifyingMessageRetrieval: Bool = false
     ) async throws {
-        generationToken += 1
-        await transport.close()
-        account = nil
-        uidValidity = nil
-        uidIndex = []
-        indexValidity = nil
-        categoryLabelsByUID = [:]
-        imapCapabilities = []
-        trashMailbox = nil
-        allMailMailbox = nil
+        await performDisconnect()
+        guard let canonical = IMAPCredentialStore.canonicalAccount(email) else {
+            throw GmailIMAPError.missingCredential
+        }
+        if let cached = sessionCredential, cached.account == canonical {
+            do {
+                try await openSession(email: email, password: cached.password,
+                                      verifyingMessageRetrieval: verifyingMessageRetrieval)
+                completeSession(account: canonical, password: cached.password)
+                return
+            } catch GmailIMAPError.credentialRejected {
+                // The password may have been replaced elsewhere; only the saved
+                // credential can decide whether the account is really rejected.
+                sessionCredential = nil
+                await performDisconnect()
+            }
+        } else {
+            sessionCredential = nil
+        }
         guard let password = try IMAPCredentialStore.credential(for: email) else {
             throw GmailIMAPError.missingCredential
         }
+        try await openSession(email: email, password: password,
+                              verifyingMessageRetrieval: verifyingMessageRetrieval)
+        completeSession(account: canonical, password: password)
+    }
+
+    private func openSession(email: String, password: String, verifyingMessageRetrieval: Bool) async throws {
         try await transport.connect(username: email, password: password)
         try await requireGmailExtensions()
         _ = try await selectInbox(verifyingMessageRetrieval: verifyingMessageRetrieval)
-        account = IMAPCredentialStore.canonicalAccount(email)
+    }
+
+    private func completeSession(account canonical: String, password: String) {
+        account = canonical
+        sessionCredential = IMAPSessionCredential(account: canonical, password: password)
+        startKeepAlive()
     }
 
     private func performAuthenticateAndSave(email: String, appPassword: String, backgroundEnabled: Bool) async throws {
-        generationToken += 1
-        await transport.close()
-        account = nil
-        uidValidity = nil
-        uidIndex = []
-        indexValidity = nil
-        categoryLabelsByUID = [:]
-        imapCapabilities = []
-        trashMailbox = nil
-        allMailMailbox = nil
+        await performDisconnect()
+        sessionCredential = nil
         let normalizedPassword = appPassword.replacingOccurrences(of: " ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedPassword.isEmpty else { throw IMAPCredentialError.emptyPassword }
-        try await transport.connect(username: email, password: normalizedPassword)
-        try await requireGmailExtensions()
-        _ = try await selectInbox(verifyingMessageRetrieval: true)
+        try await openSession(email: email, password: normalizedPassword, verifyingMessageRetrieval: true)
         try IMAPCredentialStore.save(
             appPassword: normalizedPassword,
             for: email,
             backgroundEnabled: backgroundEnabled,
             clearsRejectionLatch: true
         )
-        account = IMAPCredentialStore.canonicalAccount(email)
+        guard let canonical = IMAPCredentialStore.canonicalAccount(email) else { return }
+        completeSession(account: canonical, password: normalizedPassword)
     }
 
+    /// Ends the connection only. A dropped session keeps its approved credential so
+    /// quiet sync can reconnect; explicit `disconnect()` discards it.
     private func performDisconnect() async {
+        keepAliveTask?.cancel()
+        keepAliveTask = nil
         generationToken += 1
         await transport.close()
         account = nil
@@ -683,6 +878,34 @@ actor GmailIMAPService: MailboxPagingProvider {
         imapCapabilities = []
         trashMailbox = nil
         allMailMailbox = nil
+    }
+
+    private func startKeepAlive() {
+        keepAliveTask?.cancel()
+        let generation = generationToken
+        keepAliveTask = Task { [weak self] in
+            while true {
+                do { try await Task.sleep(for: IMAPKeepAlive.interval) } catch { return }
+                guard let self, await self.sendKeepAlive(generation: generation) else { return }
+            }
+        }
+    }
+
+    /// Returns false once this session generation ended. Busy sessions already
+    /// carry traffic, so the probe never queues behind or delays real commands.
+    private func sendKeepAlive(generation: Int) async -> Bool {
+        guard generation == generationToken, account != nil else { return false }
+        guard !isCommandBusy else { return true }
+        await acquireCommandTurn()
+        defer { releaseCommandTurn() }
+        guard generation == generationToken, account != nil else { return false }
+        do {
+            _ = try await transport.execute("NOOP")
+            return true
+        } catch {
+            await performDisconnect()
+            return false
+        }
     }
 
     /// `X-GM-MSGID`, `X-GM-THRID`, and `X-GM-RAW` all depend on this capability. Failing
